@@ -5,13 +5,13 @@
 use aiken/fuzz
 use cardano/address.{Script, VerificationKey}
 use cardano/assets.{Assets, from_asset, from_lovelace}
-use cardano/transaction.{InlineDatum, Input, Output, Transaction}
+use cardano/transaction.{Output, Transaction}
 use moiety/book.{validate_order}
 use moiety/fixtures.{
-  ada, alice_key, bob_key, book_hash, close_time, franken, mallory_key,
-  market_id, order_input, order_output, out_ref, range, resolver_hash,
-  settings_input, settings_name, settings_policy, shares_policy, tx, unit, usdm,
-  usdm_policy, vault_output,
+  ada, alice_key, bob_key, book_hash, franken, mallory_key, market_id,
+  order_input, order_output, out_ref, range, resolver_hash, settings_input,
+  settings_name, settings_policy, shares_policy, tx, unit, usdm, usdm_policy,
+  vault_output,
 }
 use moiety/shares.{validate_settle}
 use moiety/types.{
