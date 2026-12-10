@@ -1,7 +1,8 @@
-//// Optimistic resolver: assertions, disputes, the DAO court and the
-//// withdraw-0 that authorizes market resolutions. Tests named `audit_*` are
-//// regressions for issues found in review: each one is the original attack,
-//// refused, next to a passing control.
+//// Optimistic resolver: assertions, disputes that open the court, the
+//// protocol's court seat, rulings and the withdraw-0 that authorizes market
+//// resolutions. Tests named `audit_*` are regressions for issues found in
+//// review: each one is the original attack, refused, next to a passing
+//// control.
 
 use aiken/collection/list
 use cardano/address.{Address, Script, VerificationKey}
@@ -12,22 +13,26 @@ use cardano/transaction.{
   Spend, Transaction,
 }
 use contracts_library/dao/types.{
-  Draft, ProposalDatum, ProposalThresholds, ProposalTimingConfig, Voting,
+  ClosePosition, CreateProposal, Deposit, Draft, ProposalDatum,
+  ProposalThresholds, ProposalTimingConfig, StakePositionDatum, VoteProposal,
+  Voting,
 } as dao
+use contracts_library/dao/utils.{token_name_from_ref} as dao_utils
 use moiety/fixtures.{
-  ada, alice_key, bob_key, bond, close_time, court, court_invalid, court_no,
-  court_window, court_yes, franken, key_address, liveness, mallory_key,
-  market_id, market_input_for, market_output_for, market_policy, other_market_id,
-  out_ref, pay_tagged, proposal_policy, range, resolve_deadline, resolver_hash,
-  terms, treasury, tx, wallet_input,
+  ada, alice_key, bob_key, bond, claim_deadline, close_time, court,
+  court_invalid, court_no, court_window, court_yes, franken, key_address,
+  liveness, mallory_key, market_id, market_input_for, market_output_for,
+  market_policy, other_market_id, out_ref, pay_tagged, proposal_policy, range,
+  resolve_deadline, resolver_hash, stake_policy, terms, treasury, tx,
+  wallet_input,
 }
 use moiety/resolver.{
   validate_assertion, validate_authorization, validate_mint, validate_publish,
 }
 use moiety/types.{
-  Assert, AssertionDatum, AssertionSpend, AssertionStatus, BindCourt, Dispute,
-  Disputed, Finalize, ForfeitOf, Invalid, MarketDatum, NoWins, Outcome, Pending,
-  Resolve, Retire, Rule, Withdraw, YesWins,
+  Assert, AssertionDatum, AssertionSpend, AssertionStatus, Dispute, Disputed,
+  Finalize, ForfeitOf, Invalid, MarketDatum, NoWins, Outcome, Pending, Resolve,
+  Retire, Rule, Withdraw, YesWins,
 }
 use moiety/utils.{derive_id, script_address}
 
@@ -40,8 +45,10 @@ const asserted_at = 1_000_100
 
 const liveness_end = 1_100_100
 
-/// Upper bound of the disputing transaction.
+/// Upper bound of the disputing transaction, and the poll's start time.
 const disputed_at = 1_050_000
+
+const phase = 10_000
 
 const poll = "poll-1"
 
@@ -109,10 +116,6 @@ fn assertion_input(datum: AssertionDatum, lovelace: Int) -> Input {
   }
 }
 
-fn disputed(court_bound: Option<ByteArray>) -> AssertionStatus {
-  Disputed { disputer: disputer(), disputed_at, court: court_bound }
-}
-
 fn data(value: Data) -> Data {
   value
 }
@@ -144,12 +147,15 @@ fn pending_yes() -> AssertionDatum {
   assertion(YesWins, Pending)
 }
 
-fn disputed_yes() -> AssertionDatum {
-  assertion(YesWins, disputed(None))
+fn disputed_in(name: ByteArray) -> AssertionDatum {
+  assertion(
+    YesWins,
+    Disputed { disputer: disputer(), disputed_at, court: name },
+  )
 }
 
-fn ruled_yes() -> AssertionDatum {
-  assertion(YesWins, disputed(Some(poll)))
+fn disputed_yes() -> AssertionDatum {
+  disputed_in(poll)
 }
 
 // ## Assert
@@ -324,109 +330,14 @@ test retire_cannot_mint() fail {
   )
 }
 
-// ## Dispute
+// ## Dispute: match the bond and open the court in one transaction
 
-fn dispute_tx(next: AssertionDatum, lovelace: Int, upper: Int) -> Transaction {
-  Transaction {
-    ..tx(),
-    inputs: [assertion_input(pending_yes(), bond + deposit)],
-    reference_inputs: [market_ref_input(None)],
-    outputs: [assertion_output(next, lovelace)],
-    validity_range: range(asserted_at, upper),
-  }
-}
-
-fn disputed_at_time(at: Int) -> AssertionDatum {
-  assertion(
-    YesWins,
-    Disputed { disputer: disputer(), disputed_at: at, court: None },
-  )
-}
-
-fn dispute(t: Transaction) -> Bool {
-  spend(pending_yes(), Dispute { output_index: 0 }, t)
-}
-
-test dispute_matches_the_bond() {
-  dispute(dispute_tx(disputed_yes(), 2 * bond + deposit, disputed_at))
-}
-
-/// A dispute stamped far in the future could never be bound to a court.
-test audit_m01_dispute_fails_stamped_in_the_future() fail {
-  dispute(
-    dispute_tx(
-      disputed_at_time(1_000_000_000_000_000),
-      2 * bond + deposit,
-      disputed_at,
-    ),
-  )
-}
-
-test dispute_fails_backdated() fail {
-  dispute(
-    dispute_tx(
-      disputed_at_time(disputed_at - 1),
-      2 * bond + deposit,
-      disputed_at,
-    ),
-  )
-}
-
-test dispute_fails_after_liveness() fail {
-  dispute(
-    dispute_tx(
-      disputed_at_time(liveness_end + 1),
-      2 * bond + deposit,
-      liveness_end + 1,
-    ),
-  )
-}
-
-test dispute_fails_without_a_matching_bond() fail {
-  dispute(dispute_tx(disputed_yes(), 2 * bond + deposit - 1, disputed_at))
-}
-
-test dispute_fails_rewriting_the_claim() fail {
-  let flipped = AssertionDatum { ..disputed_yes(), outcome: NoWins }
-  dispute(dispute_tx(flipped, 2 * bond + deposit, disputed_at))
-}
-
-test dispute_fails_binding_a_court_at_once() fail {
-  dispute(dispute_tx(ruled_yes(), 2 * bond + deposit, disputed_at))
-}
-
-/// Once the market is settled a wrong claim's bond belongs to the treasury,
-/// not to a late disputer.
-test dispute_fails_after_the_market_is_resolved() fail {
-  let t = dispute_tx(disputed_yes(), 2 * bond + deposit, disputed_at)
-  dispute(
-    Transaction { ..t, reference_inputs: [market_ref_input(Some(NoWins))] },
-  )
-}
-
-test audit_m08_dispute_fails_with_an_unpayable_disputer() fail {
-  let broken = assertion(
-    YesWins,
-    Disputed { disputer: unpayable(), disputed_at, court: None },
-  )
-  dispute(dispute_tx(broken, 2 * bond + deposit, disputed_at))
-}
-
-test a_disputed_assertion_cannot_be_disputed_again() fail {
-  let t = dispute_tx(disputed_yes(), 3 * bond + deposit, disputed_at)
-  spend(
-    disputed_yes(),
-    Dispute { output_index: 0 },
-    Transaction {
-      ..t,
-      inputs: [assertion_input(disputed_yes(), 2 * bond + deposit)],
-    },
-  )
-}
-
-// ## The court: a poll opened in the binding transaction
-
-fn poll_datum(results: List<ByteArray>, start: Int, status) -> ProposalDatum {
+fn poll_datum(
+  results: List<ByteArray>,
+  start: Int,
+  length: Int,
+  status,
+) -> ProposalDatum {
   ProposalDatum {
     thresholds: ProposalThresholds {
       create: 1,
@@ -436,9 +347,9 @@ fn poll_datum(results: List<ByteArray>, start: Int, status) -> ProposalDatum {
       execute: 1,
     },
     timing_config: ProposalTimingConfig {
-      draft_length: 10_000,
-      voting_length: 10_000,
-      tally_length: 10_000,
+      draft_length: length,
+      voting_length: length,
+      tally_length: length,
     },
     start_time: start,
     status,
@@ -460,38 +371,111 @@ fn rulings() -> List<ByteArray> {
 }
 
 fn fresh_poll() -> ProposalDatum {
-  poll_datum(rulings(), 1_060_000, Draft { cosigning_stake: 0 })
+  poll_datum(rulings(), disputed_at, phase, Draft { cosigning_stake: 0 })
 }
 
-/// The binding transaction: it creates the poll (mints its NFT, outputs it)
-/// and moves the disputed assertion to `court: Some(poll)`.
-fn bind_tx(poll_out: Output) -> Transaction {
+/// The disputing transaction: it opens the poll (mints its NFT, outputs it)
+/// and moves the assertion to `Disputed` with that poll as its court.
+fn dispute_tx(
+  next: AssertionDatum,
+  lovelace: Int,
+  poll_out: Output,
+) -> Transaction {
   Transaction {
     ..tx(),
-    inputs: [assertion_input(disputed_yes(), 2 * bond + deposit)],
+    inputs: [assertion_input(pending_yes(), bond + deposit)],
+    reference_inputs: [market_ref_input(None)],
     mint: from_asset(proposal_policy, poll, 1),
-    outputs: [assertion_output(ruled_yes(), 2 * bond + deposit), poll_out],
+    outputs: [assertion_output(next, lovelace), poll_out],
+    validity_range: range(asserted_at, disputed_at),
   }
 }
 
-fn bind(t: Transaction) -> Bool {
-  spend(disputed_yes(), BindCourt { proposal: poll, output_index: 0 }, t)
+fn dispute(t: Transaction) -> Bool {
+  spend(pending_yes(), Dispute { proposal: poll, output_index: 0 }, t)
 }
 
-test bind_a_poll_opened_in_the_same_transaction() {
-  bind(bind_tx(poll_output(poll, fresh_poll())))
+fn standard_dispute() -> Transaction {
+  dispute_tx(
+    disputed_yes(),
+    2 * bond + deposit,
+    poll_output(poll, fresh_poll()),
+  )
+}
+
+test dispute_matches_the_bond_and_opens_the_court() {
+  dispute(standard_dispute())
+}
+
+/// A dispute stamped far in the future could never be judged.
+test audit_m01_dispute_fails_stamped_in_the_future() fail {
+  let forever = assertion(
+    YesWins,
+    Disputed {
+      disputer: disputer(),
+      disputed_at: 1_000_000_000_000,
+      court: poll,
+    },
+  )
+  dispute(
+    dispute_tx(forever, 2 * bond + deposit, poll_output(poll, fresh_poll())),
+  )
+}
+
+test dispute_fails_after_liveness() fail {
+  let t = standard_dispute()
+  dispute(
+    Transaction { ..t, validity_range: range(asserted_at, liveness_end + 1) },
+  )
+}
+
+test dispute_fails_without_a_matching_bond() fail {
+  dispute(
+    dispute_tx(
+      disputed_yes(),
+      2 * bond + deposit - 1,
+      poll_output(poll, fresh_poll()),
+    ),
+  )
+}
+
+test dispute_fails_rewriting_the_claim() fail {
+  let flipped = AssertionDatum { ..disputed_yes(), outcome: NoWins }
+  dispute(
+    dispute_tx(flipped, 2 * bond + deposit, poll_output(poll, fresh_poll())),
+  )
+}
+
+/// Once the market is settled a wrong claim's bond belongs to the treasury,
+/// not to a late disputer.
+test dispute_fails_after_the_market_is_resolved() fail {
+  let t = standard_dispute()
+  dispute(
+    Transaction { ..t, reference_inputs: [market_ref_input(Some(NoWins))] },
+  )
+}
+
+test audit_m08_dispute_fails_with_an_unpayable_disputer() fail {
+  let broken = assertion(
+    YesWins,
+    Disputed { disputer: unpayable(), disputed_at, court: poll },
+  )
+  dispute(
+    dispute_tx(broken, 2 * bond + deposit, poll_output(poll, fresh_poll())),
+  )
 }
 
 /// A poll that already exists (opened for another market, or staged in
-/// advance) cannot be bound: only a poll created right here can judge.
-test audit_m02_bind_fails_with_an_existing_poll() fail {
-  let t = bind_tx(poll_output(poll, fresh_poll()))
+/// advance) cannot be the court: only a poll opened right here can judge.
+test audit_m02_dispute_fails_with_an_existing_poll() fail {
+  let t = standard_dispute()
   expect [assertion_out, poll_out] = t.outputs
-  bind(
+  dispute(
     Transaction {
       ..t,
       mint: assets.zero,
       reference_inputs: [
+        market_ref_input(None),
         Input { output_reference: out_ref(7, 1), output: poll_out },
       ],
       outputs: [assertion_out],
@@ -500,23 +484,36 @@ test audit_m02_bind_fails_with_an_existing_poll() fail {
 }
 
 /// One poll for two disputes would let one ruling settle two markets.
-test audit_m02_bind_fails_for_two_disputes_at_once() fail {
-  let t = bind_tx(poll_output(poll, fresh_poll()))
+test audit_m02_dispute_fails_for_two_assertions_at_once() fail {
+  let t = standard_dispute()
   let second = Input {
-    ..assertion_input(disputed_yes(), 2 * bond + deposit),
+    ..assertion_input(pending_yes(), bond + deposit),
     output_reference: out_ref(6, 1),
   }
-  bind(Transaction { ..t, inputs: [second, ..t.inputs] })
+  dispute(Transaction { ..t, inputs: [second, ..t.inputs] })
 }
 
-test bind_fails_with_options_in_another_order() fail {
-  bind(
-    bind_tx(
+test dispute_fails_naming_another_poll_as_its_court() fail {
+  dispute(
+    dispute_tx(
+      disputed_in("other"),
+      2 * bond + deposit,
+      poll_output(poll, fresh_poll()),
+    ),
+  )
+}
+
+test dispute_fails_with_options_in_another_order() fail {
+  dispute(
+    dispute_tx(
+      disputed_yes(),
+      2 * bond + deposit,
       poll_output(
         poll,
         poll_datum(
           [court_no, court_yes, court_invalid],
-          1_060_000,
+          disputed_at,
+          phase,
           Draft { cosigning_stake: 0 },
         ),
       ),
@@ -524,46 +521,80 @@ test bind_fails_with_options_in_another_order() fail {
   )
 }
 
-test bind_fails_with_a_poll_older_than_the_dispute() fail {
-  bind(
-    bind_tx(
+test dispute_fails_with_a_poll_already_voting() fail {
+  dispute(
+    dispute_tx(
+      disputed_yes(),
+      2 * bond + deposit,
+      poll_output(poll, poll_datum(rulings(), disputed_at, phase, Voting)),
+    ),
+  )
+}
+
+/// The poll starts with the dispute: the one who opens the court cannot push
+/// it later.
+test audit_r02_dispute_fails_with_a_poll_starting_later() fail {
+  dispute(
+    dispute_tx(
+      disputed_yes(),
+      2 * bond + deposit,
       poll_output(
         poll,
-        poll_datum(rulings(), disputed_at - 1, Draft { cosigning_stake: 0 }),
+        poll_datum(
+          rulings(),
+          disputed_at + 1,
+          phase,
+          Draft { cosigning_stake: 0 },
+        ),
       ),
     ),
   )
 }
 
-test bind_fails_with_a_poll_already_voting() fail {
-  bind(bind_tx(poll_output(poll, poll_datum(rulings(), 1_060_000, Voting))))
-}
-
-test bind_fails_naming_another_poll() fail {
-  let t = bind_tx(poll_output(poll, fresh_poll()))
-  spend(disputed_yes(), BindCourt { proposal: "other", output_index: 0 }, t)
-}
-
-test bind_fails_for_a_pending_assertion() fail {
-  let t = bind_tx(poll_output(poll, fresh_poll()))
-  spend(
-    pending_yes(),
-    BindCourt { proposal: poll, output_index: 0 },
-    Transaction {
-      ..t,
-      inputs: [assertion_input(pending_yes(), bond + deposit)],
-    },
+/// A court whose poll would end too late to apply its ruling before the
+/// market's deadline is refused (whoever controls the DAO's timings cannot
+/// turn a dispute into a late ruling either).
+test audit_r02_dispute_fails_when_the_court_cannot_rule_in_time() fail {
+  let too_long = ( resolve_deadline - liveness - disputed_at ) / 3 + 1
+  dispute(
+    dispute_tx(
+      disputed_yes(),
+      2 * bond + deposit,
+      poll_output(
+        poll,
+        poll_datum(
+          rulings(),
+          disputed_at,
+          too_long,
+          Draft { cosigning_stake: 0 },
+        ),
+      ),
+    ),
   )
 }
 
-test bind_fails_twice() fail {
-  let t = bind_tx(poll_output(poll, fresh_poll()))
+test a_court_that_just_fits_is_accepted() {
+  let fits = ( resolve_deadline - liveness - disputed_at ) / 3
+  dispute(
+    dispute_tx(
+      disputed_yes(),
+      2 * bond + deposit,
+      poll_output(
+        poll,
+        poll_datum(rulings(), disputed_at, fits, Draft { cosigning_stake: 0 }),
+      ),
+    ),
+  )
+}
+
+test a_disputed_assertion_cannot_be_disputed_again() fail {
+  let t = standard_dispute()
   spend(
-    ruled_yes(),
-    BindCourt { proposal: poll, output_index: 0 },
+    disputed_yes(),
+    Dispute { proposal: poll, output_index: 0 },
     Transaction {
       ..t,
-      inputs: [assertion_input(ruled_yes(), 2 * bond + deposit)],
+      inputs: [assertion_input(disputed_yes(), 2 * bond + deposit)],
     },
   )
 }
@@ -679,7 +710,7 @@ fn receipt_input(ruling_script: ByteArray, name: ByteArray) -> Input {
 
 fn rule_tx(receipt: Input, outcome: Outcome, payee: Address) -> Transaction {
   let t = conclude_tx(
-    ruled_yes(),
+    disputed_yes(),
     2 * bond + deposit,
     outcome,
     payee,
@@ -691,7 +722,7 @@ fn rule_tx(receipt: Input, outcome: Outcome, payee: Address) -> Transaction {
 
 test the_court_upholds_the_claim_and_pays_the_proposer() {
   spend(
-    ruled_yes(),
+    disputed_yes(),
     Rule,
     rule_tx(receipt_input(court_yes, poll), YesWins, proposer()),
   )
@@ -699,7 +730,7 @@ test the_court_upholds_the_claim_and_pays_the_proposer() {
 
 test the_court_overturns_the_claim_and_pays_the_disputer() {
   spend(
-    ruled_yes(),
+    disputed_yes(),
     Rule,
     rule_tx(receipt_input(court_no, poll), NoWins, disputer()),
   )
@@ -707,7 +738,7 @@ test the_court_overturns_the_claim_and_pays_the_disputer() {
 
 test an_invalid_ruling_pays_the_disputer() {
   spend(
-    ruled_yes(),
+    disputed_yes(),
     Rule,
     rule_tx(receipt_input(court_invalid, poll), Invalid, disputer()),
   )
@@ -723,12 +754,12 @@ test audit_m03_a_ruling_applies_after_the_poll_was_closed_elsewhere() {
       input.output.address.payment_credential == Script(proposal_policy)
     },
   )
-  no_poll_in_sight && spend(ruled_yes(), Rule, t)
+  no_poll_in_sight && spend(disputed_yes(), Rule, t)
 }
 
 test rule_fails_paying_the_losing_party() fail {
   spend(
-    ruled_yes(),
+    disputed_yes(),
     Rule,
     rule_tx(receipt_input(court_no, poll), NoWins, proposer()),
   )
@@ -736,7 +767,7 @@ test rule_fails_paying_the_losing_party() fail {
 
 test rule_fails_resolving_against_the_ruling() fail {
   spend(
-    ruled_yes(),
+    disputed_yes(),
     Rule,
     rule_tx(receipt_input(court_no, poll), YesWins, disputer()),
   )
@@ -744,12 +775,12 @@ test rule_fails_resolving_against_the_ruling() fail {
 
 test rule_fails_without_a_receipt() fail {
   let t = rule_tx(receipt_input(court_no, poll), NoWins, disputer())
-  spend(ruled_yes(), Rule, Transaction { ..t, reference_inputs: [] })
+  spend(disputed_yes(), Rule, Transaction { ..t, reference_inputs: [] })
 }
 
 test rule_fails_with_the_receipt_of_another_poll() fail {
   spend(
-    ruled_yes(),
+    disputed_yes(),
     Rule,
     rule_tx(receipt_input(court_no, "other"), NoWins, disputer()),
   )
@@ -761,12 +792,12 @@ test rule_fails_with_a_receipt_away_from_its_court() fail {
     ..receipt,
     output: Output { ..receipt.output, address: key_address(mallory_key) },
   }
-  spend(ruled_yes(), Rule, rule_tx(moved, NoWins, disputer()))
+  spend(disputed_yes(), Rule, rule_tx(moved, NoWins, disputer()))
 }
 
-test rule_fails_before_a_court_is_bound() fail {
+test rule_fails_for_a_pending_assertion() fail {
   spend(
-    disputed_yes(),
+    pending_yes(),
     Rule,
     rule_tx(receipt_input(court_no, poll), NoWins, disputer()),
   )
@@ -874,56 +905,12 @@ test an_unfinalized_claim_gets_its_bond_back_after_the_deadline() {
   )
 }
 
-/// A disputer who never takes the claim to court does not get a free path
-/// to Invalid: the claim keeps both bonds.
-test audit_m07_a_dispute_never_taken_to_court_pays_the_proposer() {
-  spend(
-    disputed_yes(),
-    Withdraw,
-    withdraw_tx(
-      disputed_yes(),
-      2 * bond + deposit,
-      [market_ref_input(None)],
-      [pay_tagged(proposer(), from_lovelace(2 * bond + deposit), tag())],
-      resolve_deadline + 1,
-    ),
-  )
-}
-
-test audit_m07_the_disputer_cannot_take_back_an_unused_dispute() fail {
-  spend(
-    disputed_yes(),
-    Withdraw,
-    withdraw_tx(
-      disputed_yes(),
-      2 * bond + deposit,
-      [market_ref_input(None)],
-      split_refund(),
-      resolve_deadline + 1,
-    ),
-  )
-}
-
-test a_court_that_never_ruled_returns_each_bond() {
-  spend(
-    ruled_yes(),
-    Withdraw,
-    withdraw_tx(
-      ruled_yes(),
-      2 * bond + deposit,
-      [market_ref_input(None)],
-      split_refund(),
-      resolve_deadline + 1,
-    ),
-  )
-}
-
 test a_ruling_nobody_applied_still_decides_the_bonds() {
   spend(
-    ruled_yes(),
+    disputed_yes(),
     Withdraw,
     withdraw_tx(
-      ruled_yes(),
+      disputed_yes(),
       2 * bond + deposit,
       [market_ref_input(None), receipt_input(court_no, poll)],
       [pay_tagged(disputer(), from_lovelace(2 * bond + deposit), tag())],
@@ -932,29 +919,63 @@ test a_ruling_nobody_applied_still_decides_the_bonds() {
   )
 }
 
-test a_ruling_nobody_applied_cannot_be_ignored_by_its_loser() fail {
+/// Receipts are permanent, so leaving one out buys nothing: until the claim
+/// deadline a dispute without a receipt shown cannot be split.
+test audit_r01_the_loser_cannot_split_by_omitting_the_receipt() fail {
   spend(
-    ruled_yes(),
+    disputed_yes(),
     Withdraw,
     withdraw_tx(
-      ruled_yes(),
+      disputed_yes(),
       2 * bond + deposit,
-      [market_ref_input(None), receipt_input(court_no, poll)],
+      [market_ref_input(None)],
       split_refund(),
       resolve_deadline + 1,
     ),
   )
 }
 
-test withdraw_fails_before_the_deadline_while_unsettled() fail {
+test a_court_that_never_ruled_returns_each_bond_after_the_claim_deadline() {
   spend(
-    ruled_yes(),
+    disputed_yes(),
     Withdraw,
     withdraw_tx(
-      ruled_yes(),
+      disputed_yes(),
       2 * bond + deposit,
       [market_ref_input(None)],
       split_refund(),
+      claim_deadline + 1,
+    ),
+  )
+}
+
+test a_self_dispute_returns_the_whole_pot_after_the_claim_deadline() {
+  let own = assertion(
+    YesWins,
+    Disputed { disputer: proposer(), disputed_at, court: poll },
+  )
+  spend(
+    own,
+    Withdraw,
+    withdraw_tx(
+      own,
+      2 * bond + deposit,
+      [market_ref_input(None)],
+      [pay_tagged(proposer(), from_lovelace(2 * bond + deposit), tag())],
+      claim_deadline + 1,
+    ),
+  )
+}
+
+test withdraw_fails_before_the_deadline_while_unsettled() fail {
+  spend(
+    disputed_yes(),
+    Withdraw,
+    withdraw_tx(
+      disputed_yes(),
+      2 * bond + deposit,
+      [market_ref_input(None), receipt_input(court_no, poll)],
+      [pay_tagged(disputer(), from_lovelace(2 * bond + deposit), tag())],
       resolve_deadline,
     ),
   )
@@ -971,10 +992,10 @@ test withdraw_fails_without_burning_the_nft() fail {
   spend(pending_yes(), Withdraw, Transaction { ..t, mint: assets.zero })
 }
 
-// ## Authorization: the withdraw-0 behind every resolution
+// ## Authorization: markets
 
 fn authorize(t: Transaction) -> Bool {
-  validate_authorization(market_policy, resolver_hash, t)
+  validate_authorization(market_policy, stake_policy, resolver_hash, t)
 }
 
 fn finalizing_tx() -> Transaction {
@@ -993,13 +1014,16 @@ test refuses_a_market_without_an_assertion() fail {
   authorize(Transaction { ..tx(), inputs: [market_ref_input(None)] })
 }
 
-test refuses_when_the_assertion_is_only_disputed() fail {
+test refuses_when_the_assertion_is_only_being_disputed() fail {
   let t = finalize_tx(YesWins, proposer(), liveness_end + 1)
   authorize(
     Transaction {
       ..t,
       redeemers: [
-        redeemer(Spend(assertion_ref()), data(Dispute { output_index: 0 })),
+        redeemer(
+          Spend(assertion_ref()),
+          data(Dispute { proposal: poll, output_index: 0 }),
+        ),
         ..t.redeemers
       ],
     },
@@ -1027,6 +1051,121 @@ test refuses_a_transaction_with_only_key_resolved_markets() fail {
     Transaction {
       ..tx(),
       inputs: [market_input_for(market_id(), terms(ada, None))],
+    },
+  )
+}
+
+// ## Authorization: the court seat
+
+fn seat_ref() -> OutputReference {
+  out_ref(9, 4)
+}
+
+fn seat_input() -> Input {
+  Input {
+    output_reference: seat_ref(),
+    output: Output {
+      address: script_address(stake_policy),
+      value: from_lovelace(2_000_000)
+        |> assets.add(stake_policy, "seat", 1)
+        |> assets.add(fixtures.usdm_policy, "COURT", 1000),
+      datum: InlineDatum(
+        StakePositionDatum {
+          owner: Script(resolver_hash),
+          delegatee: None,
+          locks: [],
+        },
+      ),
+      reference_script: None,
+    },
+  }
+}
+
+fn seat_poll() -> ByteArray {
+  token_name_from_ref(seat_ref())
+}
+
+/// A dispute whose court is opened by the protocol's seat.
+fn seat_dispute_tx(seat_action: Data, bound: ByteArray) -> Transaction {
+  Transaction {
+    ..tx(),
+    inputs: [seat_input(), assertion_input(pending_yes(), bond + deposit)],
+    redeemers: [
+      redeemer(Spend(seat_ref()), seat_action),
+      redeemer(
+        Spend(assertion_ref()),
+        data(Dispute { proposal: bound, output_index: 0 }),
+      ),
+    ],
+  }
+}
+
+test the_seat_opens_the_court_of_the_dispute_in_its_transaction() {
+  authorize(seat_dispute_tx(data(CreateProposal), seat_poll()))
+}
+
+/// The seat's stake must never sponsor a poll that is not this dispute's
+/// court.
+test the_seat_refuses_to_open_a_poll_the_dispute_does_not_bind() fail {
+  authorize(seat_dispute_tx(data(CreateProposal), poll))
+}
+
+test the_seat_refuses_to_open_a_poll_without_a_dispute() fail {
+  authorize(
+    Transaction {
+      ..tx(),
+      inputs: [seat_input()],
+      redeemers: [redeemer(Spend(seat_ref()), data(CreateProposal))],
+    },
+  )
+}
+
+test the_seat_refuses_two_assertions_in_one_transaction() fail {
+  let t = seat_dispute_tx(data(CreateProposal), seat_poll())
+  let second = Input {
+    ..assertion_input(pending_yes(), bond + deposit),
+    output_reference: out_ref(6, 1),
+  }
+  authorize(
+    Transaction {
+      ..t,
+      inputs: [second, ..t.inputs],
+      redeemers: [
+        redeemer(
+          Spend(second.output_reference),
+          data(Dispute { proposal: seat_poll(), output_index: 1 }),
+        ),
+        ..t.redeemers
+      ],
+    },
+  )
+}
+
+test the_seat_never_votes() fail {
+  authorize(
+    seat_dispute_tx(
+      data(VoteProposal { proposal_id: poll, voted_option: 1 }),
+      seat_poll(),
+    ),
+  )
+}
+
+test the_seat_never_closes() fail {
+  authorize(seat_dispute_tx(data(ClosePosition), seat_poll()))
+}
+
+test the_seat_never_withdraws_its_stake() fail {
+  authorize(seat_dispute_tx(data(dao.Withdraw { amount: 1 }), seat_poll()))
+}
+
+/// A deposit only adds stake and prunes expired locks: anyone may top the
+/// seat up.
+test anyone_may_deposit_into_the_seat() {
+  authorize(
+    Transaction {
+      ..tx(),
+      inputs: [seat_input()],
+      redeemers: [redeemer(Spend(seat_ref()), data(Deposit))],
     },
   )
 }

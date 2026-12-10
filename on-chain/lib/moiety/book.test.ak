@@ -140,7 +140,7 @@ test bid_in_usdm_keeps_its_ada_deposit() {
   let after = from_lovelace(2_500_000)
     |> assets.add(usdm_policy, "USDM", 6_000_000 - 4 * 600_000)
     |> assets.merge(shares(Yes, 4))
-  fill(bid, fill_tx(bid, before, after))
+  fill(bid, usdm_market(fill_tx(bid, before, after)))
 }
 
 test bid_in_usdm_fails_losing_its_ada_deposit() fail {
@@ -148,6 +148,25 @@ test bid_in_usdm_fails_losing_its_ada_deposit() fail {
   let before = from_lovelace(2_000_000)
     |> assets.add(usdm_policy, "USDM", 6_000_000)
   let after = from_lovelace(1_500_000)
+    |> assets.add(usdm_policy, "USDM", 6_000_000 - 4 * 600_000)
+    |> assets.merge(shares(Yes, 4))
+  fill(bid, usdm_market(fill_tx(bid, before, after)))
+}
+
+fn usdm_market(t: Transaction) -> Transaction {
+  Transaction {
+    ..t,
+    reference_inputs: [fixtures.market_input(fixtures.terms(usdm, None))],
+  }
+}
+
+/// Prices are quoted in the market's collateral: an order quoting another
+/// asset is never filled.
+test fill_fails_for_an_order_quoting_another_collateral() fail {
+  let bid = OrderDatum { ..order(Yes, Bid, 600_000), collateral: usdm }
+  let before = from_lovelace(2_000_000)
+    |> assets.add(usdm_policy, "USDM", 6_000_000)
+  let after = from_lovelace(2_500_000)
     |> assets.add(usdm_policy, "USDM", 6_000_000 - 4 * 600_000)
     |> assets.merge(shares(Yes, 4))
   fill(bid, fill_tx(bid, before, after))

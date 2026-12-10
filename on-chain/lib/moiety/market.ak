@@ -20,8 +20,9 @@ use moiety/types.{
   ProtocolParams, Resolve,
 }
 use moiety/utils.{
-  derive_id, ends_by, is_valid_asset, max_fee_bps, paid_with_tag, read_params,
-  script_address, starts_from, well_formed_address,
+  derive_id, ends_by, is_valid_asset, max_fee_bps, min_bond, min_claim_window,
+  min_liveness, paid_with_tag, read_params, script_address, starts_from,
+  well_formed_address,
 }
 
 /// Minting policy of the market NFT.
@@ -85,10 +86,11 @@ pub fn well_formed(datum: MarketDatum, params: ProtocolParams) -> Bool {
     datum.fee_bps >= 0,
     datum.fee_bps <= max_fee_bps,
     well_formed_address(datum.treasury),
-    datum.bond > 0,
-    datum.liveness > 0,
+    datum.bond >= min_bond,
+    datum.liveness >= min_liveness,
     datum.court_window >= 0,
-    params.min_claim_window >= 0,
+    params.min_claim_window >= min_claim_window,
+    params.creation_fee >= 0,
     // Windows.
     datum.close_time < datum.resolve_deadline,
     datum.resolve_deadline - datum.close_time > datum.liveness + datum.court_window,

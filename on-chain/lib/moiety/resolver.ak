@@ -3,22 +3,25 @@
 //// A market that names this script as its resolver is resolved in one of two
 //// ways. Anyone may assert an outcome by locking the market's bond; if nobody
 //// disputes it before its liveness window ends, it stands and anyone can
-//// finalize it. A dispute locks the same bond and is taken to a court: a
-//// contracts-library DAO poll whose three options are the three court ruling
-//// scripts, opened in the very transaction that binds it to the dispute. When
-//// the poll closes, its winning ruling script mints a permanent receipt named
-//// after the poll; anyone then applies that ruling. The side the ruling
-//// agrees with takes both bonds.
+//// finalize it. Disputing locks the same bond and opens the court in the same
+//// transaction: a contracts-library DAO poll whose three options are the
+//// three court ruling scripts. When the poll closes, its winning ruling script
+//// mints a permanent receipt named after the poll; anyone then applies that
+//// ruling. The side the ruling agrees with takes both bonds.
+////
+//// Opening a poll needs DAO stake. So that any watcher can dispute, the
+//// protocol holds a court seat: a DAO stake position owned by this script.
+//// This script's withdraw-0 lets the seat do exactly two things: open the
+//// poll of the one dispute in the same transaction, or take a deposit (which
+//// also prunes its expired locks).
 ////
 //// Every parameter comes from the market itself (bond, liveness, court
 //// window, treasury), so Settings has no say over a live market's
 //// resolution.
 ////
-//// The market only asks for this script's withdraw-0. Following the library's
-//// caution on script authorizers, the withdraw handler approves a transaction
-//// only if EVERY market resolution in it that relies on this resolver is
-//// backed by an assertion of the same market that finalizes or is ruled on in
-//// that transaction; the assertion's own validator checks the outcome.
+//// Following the library's caution on script authorizers, the withdraw-0
+//// inspects every action that relies on it in the transaction: every market
+//// resolution naming this resolver and every use of the seat.
 
 use aiken/collection/dict
 use aiken/collection/list
@@ -29,12 +32,15 @@ use cardano/certificate.{Certificate, RegisterCredential}
 use cardano/transaction.{
   InlineDatum, Input, Output, OutputReference, Spend, Transaction,
 }
-use contracts_library/dao/types.{Draft, ProposalDatum} as dao
+use contracts_library/dao/types.{
+  CreateProposal, Deposit, Draft, ProposalDatum, StakePositionDatum,
+  StakeRedeemer,
+} as dao
+use contracts_library/dao/utils.{token_name_from_ref} as dao_utils
 use moiety/types.{
-  Assert, AssertionDatum, AssertionSpend, BindCourt, CourtEffects, Dispute,
-  Disputed, Finalize, ForfeitOf, Invalid, MarketDatum, MarketId, MarketSpend,
-  NoWins, Outcome, Pending, Resolve, ResolverMint, Retire, Rule, Withdraw,
-  YesWins,
+  Assert, AssertionDatum, AssertionSpend, CourtEffects, Dispute, Disputed,
+  Finalize, ForfeitOf, Invalid, MarketDatum, MarketId, MarketSpend, NoWins,
+  Outcome, Pending, Resolve, ResolverMint, Retire, Rule, Withdraw, YesWins,
 }
 use moiety/utils.{
   derive_id, ends_by, find_market, inputs_at, paid_with_tag, redeemer_of,
@@ -119,47 +125,39 @@ pub fn validate_assertion(
   let tag: Data = own_ref
 
   when redeemer is {
-    Dispute { output_index } -> {
+    Dispute { proposal, output_index } -> {
       expect Pending = datum.status
       expect Some((next_datum, next_value)) = continuation(
         tx.outputs,
         output_index,
         own_input,
       )
-      expect Disputed { disputer, disputed_at, court: None } = next_datum.status
+      expect Disputed { disputer, disputed_at, court: bound } = next_datum.status
       let terms = find_market(tx.reference_inputs, market_policy, datum.market)
+      // The court is opened right here: its poll is minted in this very
+      // transaction, and this is the only assertion in it, so one poll can
+      // only ever judge one dispute.
+      expect assets.quantity_of(tx.mint, proposal_policy, proposal) == 1
+      expect [_] = inputs_at(tx.inputs, own_policy)
+      let poll = new_poll(tx.outputs, proposal_policy, proposal)
+      expect Draft { .. } = poll.status
+      let timing = poll.timing_config
+      let court_end = poll.start_time + timing.draft_length + timing.voting_length + timing.tally_length
       and {
         // A settled market has nothing left to dispute.
         terms.outcome == None,
         ends_by(tx.validity_range, datum.liveness_end),
         disputed_at == upper_end(tx.validity_range),
         well_formed_address(disputer),
+        bound == proposal,
         next_datum == AssertionDatum { ..datum, status: next_datum.status },
         assets.lovelace_of(next_value) >= held + datum.bond,
-      }
-    }
-
-    BindCourt { proposal, output_index } -> {
-      expect Disputed { disputer, disputed_at, court: None } = datum.status
-      expect Some((next_datum, next_value)) = continuation(
-        tx.outputs,
-        output_index,
-        own_input,
-      )
-      // The poll is created in this very transaction, and this is the only
-      // assertion in it: one poll can only ever judge one dispute.
-      expect assets.quantity_of(tx.mint, proposal_policy, proposal) == 1
-      expect [_] = inputs_at(tx.inputs, own_policy)
-      let poll = new_poll(tx.outputs, proposal_policy, proposal)
-      expect Draft { .. } = poll.status
-      and {
+        // The poll's options are exactly the three rulings, in order.
         poll.results == [court.yes_wins, court.no_wins, court.invalid],
-        poll.start_time >= disputed_at,
-        next_datum == AssertionDatum {
-          ..datum,
-          status: Disputed { disputer, disputed_at, court: Some(proposal) },
-        },
-        assets.lovelace_of(next_value) >= held,
+        poll.start_time == disputed_at,
+        // The court rules with a liveness window still left to apply it
+        // before the market's deadline.
+        court_end + terms.liveness <= terms.resolve_deadline,
       }
     }
 
@@ -174,7 +172,7 @@ pub fn validate_assertion(
     }
 
     Rule -> {
-      expect Disputed { disputer, court: Some(proposal), .. } = datum.status
+      expect Disputed { disputer, court: proposal, .. } = datum.status
       expect Some(ruling) = receipt_ruling(tx.reference_inputs, court, proposal)
       and {
         retired,
@@ -208,11 +206,7 @@ pub fn validate_assertion(
                 // Nobody finalized an undisputed claim: its bond goes home.
                 Pending ->
                   paid_with_tag(tx.outputs, datum.proposer, tag) >= held
-                // The disputer never took the claim to court although the
-                // market left room for one: the claim stands for the bonds.
-                Disputed { court: None, .. } ->
-                  paid_with_tag(tx.outputs, datum.proposer, tag) >= held
-                Disputed { disputer, court: Some(proposal), .. } ->
+                Disputed { disputer, court: proposal, .. } ->
                   when receipt_ruling(tx.reference_inputs, court, proposal) is {
                     // The court ruled but nobody applied it in time: the
                     // ruling still decides who was right.
@@ -222,15 +216,19 @@ pub fn validate_assertion(
                         winner(datum, disputer, ruling),
                         tag,
                       ) >= held
-                    // The court never ruled: each side takes its bond back.
-                    None ->
-                      if disputer == datum.proposer {
-                        paid_with_tag(tx.outputs, disputer, tag) >= held
-                      } else {
-                        and {
-                          paid_with_tag(tx.outputs, disputer, tag) >= datum.bond,
-                          paid_with_tag(tx.outputs, datum.proposer, tag) >= held - datum.bond,
-                        }
+                    // No receipt shown. Receipts are permanent, so a ruling
+                    // that exists can be shown until the claim deadline;
+                    // only after it do both sides take their own bond back.
+                    None -> and {
+                        starts_after(tx.validity_range, terms.claim_deadline),
+                        if disputer == datum.proposer {
+                          paid_with_tag(tx.outputs, disputer, tag) >= held
+                        } else {
+                          and {
+                            paid_with_tag(tx.outputs, disputer, tag) >= datum.bond,
+                            paid_with_tag(tx.outputs, datum.proposer, tag) >= held - datum.bond,
+                          }
+                        },
                       }
                   }
               },
@@ -354,15 +352,81 @@ pub fn receipt_ruling(
 
 // ## Authorization (withdraw-0)
 
-/// Approves the transaction only if every market resolved in it that names
-/// this resolver is backed by one of its assertions finalizing or being ruled
-/// on in the same transaction.
+/// Approves the transaction only if everything in it that relies on this
+/// script is legitimate:
+///
+/// - every market resolved in it that names this resolver is backed by one of
+///   its assertions finalizing or being ruled on in the same transaction;
+/// - every use of the court seat (a DAO stake position owned by this script)
+///   is either a deposit, or the opening of exactly the poll that the single
+///   dispute of this transaction binds.
+///
+/// A transaction with neither is refused.
 pub fn validate_authorization(
   market_policy: PolicyId,
+  stake_policy: PolicyId,
   own_hash: ScriptHash,
   tx: Transaction,
 ) -> Bool {
-  let relying = list.filter_map(
+  let relying = markets_relying(market_policy, own_hash, tx)
+  let seat = seat_inputs(stake_policy, own_hash, tx)
+  let assertion_actions = list.filter_map(
+    inputs_at(tx.inputs, own_hash),
+    fn(input) {
+      expect Some(raw) = redeemer_of(tx, Spend(input.output_reference))
+      expect action: AssertionSpend = raw
+      expect InlineDatum(datum_raw) = input.output.datum
+      expect assertion: AssertionDatum = datum_raw
+      Some((assertion.market, action))
+    },
+  )
+  let markets_ok = list.all(
+    relying,
+    fn(market) {
+      list.any(
+        assertion_actions,
+        fn(pair) {
+          let (m, action) = pair
+          m == market && when action is {
+            Finalize | Rule -> True
+            _ -> False
+          }
+        },
+      )
+    },
+  )
+  let seat_ok = list.all(
+    seat,
+    fn(pair) {
+      let (seat_ref, action) = pair
+      when action is {
+        Deposit -> True
+        CreateProposal ->
+          // The poll this seat opens is named after the seat's input, and
+          // it must be the poll of the one dispute in this transaction.
+          when assertion_actions is {
+            [(_, Dispute { proposal, .. })] ->
+              proposal == token_name_from_ref(seat_ref)
+            _ -> False
+          }
+        _ -> False
+      }
+    },
+  )
+  and {
+    relying != [] || seat != [],
+    markets_ok,
+    seat_ok,
+  }
+}
+
+/// Ids of the markets spent in the transaction that name this resolver.
+fn markets_relying(
+  market_policy: PolicyId,
+  own_hash: ScriptHash,
+  tx: Transaction,
+) -> List<MarketId> {
+  list.filter_map(
     tx.inputs,
     fn(input) {
       if input.output.address.payment_credential == Script(market_policy) {
@@ -381,28 +445,31 @@ pub fn validate_authorization(
       }
     },
   )
-  let concluding = list.filter_map(
+}
+
+/// The court seat's stake positions spent in the transaction, with how.
+fn seat_inputs(
+  stake_policy: PolicyId,
+  own_hash: ScriptHash,
+  tx: Transaction,
+) -> List<(OutputReference, StakeRedeemer)> {
+  list.filter_map(
     tx.inputs,
     fn(input) {
-      if input.output.address.payment_credential == Script(own_hash) {
-        expect Some(raw) = redeemer_of(tx, Spend(input.output_reference))
-        expect action: AssertionSpend = raw
-        when action is {
-          Finalize | Rule -> {
-            expect InlineDatum(datum_raw) = input.output.datum
-            expect assertion: AssertionDatum = datum_raw
-            Some(assertion.market)
-          }
-          _ -> None
+      if input.output.address.payment_credential == Script(stake_policy) {
+        expect InlineDatum(raw) = input.output.datum
+        expect position: StakePositionDatum = raw
+        if position.owner == Script(own_hash) {
+          expect Some(redeemer) = redeemer_of(tx, Spend(input.output_reference))
+          expect action: StakeRedeemer = redeemer
+          Some((input.output_reference, action))
+        } else {
+          None
         }
       } else {
         None
       }
     },
-  )
-  relying != [] && list.all(
-    relying,
-    fn(market) { list.has(concluding, market) },
   )
 }
 

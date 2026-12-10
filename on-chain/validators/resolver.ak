@@ -10,9 +10,12 @@ use moiety/types.{AssertionDatum, AssertionSpend, CourtEffects, ResolverMint}
 /// Optimistic resolver with a contracts-library DAO court. Markets opt in by
 /// naming `Script(<this hash>)` as their resolver. Every parameter of a
 /// resolution (bond, liveness, court window, treasury) comes from the market.
+/// `stake_policy` is the DAO's stake validator, where the protocol's court
+/// seat (a stake position owned by this script) lives.
 validator resolver(
   market_policy: PolicyId,
   proposal_policy: PolicyId,
+  stake_policy: PolicyId,
   court: CourtEffects,
 ) {
   mint(redeemer: ResolverMint, policy_id: PolicyId, tx: Transaction) {
@@ -39,7 +42,7 @@ validator resolver(
 
   withdraw(_redeemer: Data, credential: Credential, tx: Transaction) {
     expect Script(own_hash) = credential
-    validate_authorization(market_policy, own_hash, tx)
+    validate_authorization(market_policy, stake_policy, own_hash, tx)
   }
 
   publish(_redeemer: Data, certificate: Certificate, _tx: Transaction) {

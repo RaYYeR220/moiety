@@ -88,6 +88,8 @@ fn validate_fill(
     ends_by(tx.validity_range, datum.expires),
     terms.outcome == None,
     ends_by(tx.validity_range, terms.resolve_deadline),
+    // Prices are quoted in the market's own collateral.
+    datum.collateral == terms.collateral,
     continuation.address == own_input.output.address,
     continuation.reference_script == None,
     when datum.kind is {

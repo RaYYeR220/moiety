@@ -25,6 +25,14 @@ pub const max_fee_bps = 1000
 /// Basis-point denominator.
 pub const bps = 10000
 
+/// Floors that hold whatever Settings says: a market's bond, liveness and
+/// claim window can be made longer by governance, never vanishingly small.
+pub const min_bond = 1_000_000
+
+pub const min_liveness = 10_000
+
+pub const min_claim_window = 10_000
+
 // ## Time
 
 /// The validity range ends at or before `t` (the transaction cannot be

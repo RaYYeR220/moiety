@@ -16,7 +16,7 @@ use moiety/types.{
   CreateMarket, CreationFee, Invalid, MarketDatum, NoWins, Outcome,
   ProtocolParams, Resolve, YesWins,
 }
-use moiety/utils.{script_address}
+use moiety/utils.{script_address} as utils
 
 // ## Creation
 
@@ -539,5 +539,48 @@ test resolve_fails_for_a_utxo_without_the_market_nft() fail {
       inputs: [fake],
       outputs: [Output { ..out, value: from_lovelace(2_000_000) }],
     },
+  )
+}
+
+// ## Floors that hold whatever Settings says
+
+test create_fails_with_a_bond_below_the_floor() fail {
+  let p = ProtocolParams { ..params(), bond: utils.min_bond - 1 }
+  create(create_tx(MarketDatum { ..fresh(), bond: utils.min_bond - 1 }, p))
+}
+
+test create_fails_with_a_liveness_below_the_floor() fail {
+  let p = ProtocolParams { ..params(), liveness: utils.min_liveness - 1 }
+  create(
+    create_tx(MarketDatum { ..fresh(), liveness: utils.min_liveness - 1 }, p),
+  )
+}
+
+test create_fails_when_settings_carry_a_tiny_claim_window() fail {
+  let p = ProtocolParams { ..params(), min_claim_window: 1 }
+  create(create_tx(fresh(), p))
+}
+
+test create_fails_when_settings_carry_a_negative_creation_fee() fail {
+  let p = ProtocolParams { ..params(), creation_fee: -1 }
+  create(create_tx(fresh(), p))
+}
+
+test create_at_the_floors() {
+  let p = ProtocolParams {
+    ..params(),
+    bond: utils.min_bond,
+    liveness: utils.min_liveness,
+    min_claim_window: utils.min_claim_window,
+  }
+  create(
+    create_tx(
+      MarketDatum {
+        ..fresh(),
+        bond: utils.min_bond,
+        liveness: utils.min_liveness,
+      },
+      p,
+    ),
   )
 }

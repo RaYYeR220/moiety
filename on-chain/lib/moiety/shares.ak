@@ -1,7 +1,8 @@
 //// Shares: the conditional-token settlement layer.
 ////
 //// One unit of collateral mints a complete set (one YES share and one NO
-//// share). A complete set always burns back for one unit. Once the market is
+//// share). Until the market settles, a complete set always burns back for
+//// one unit. Once the market is
 //// resolved, a winning share pays one unit (minus the market's fee), a losing
 //// share pays nothing, and on `Invalid` every share pays half a unit.
 ////

@@ -201,12 +201,15 @@ pub type AssertionDatum {
 
 pub type AssertionStatus {
   Pending
+  /// Challenged: the court (a DAO poll opened in the disputing transaction)
+  /// decides.
   Disputed {
     disputer: Address,
-    /// POSIX ms, the upper bound of the disputing transaction.
+    /// POSIX ms, the upper bound of the disputing transaction, which is also
+    /// the poll's start time.
     disputed_at: Int,
-    /// Asset name of the DAO proposal NFT acting as the court, once bound.
-    court: Option<AssetName>,
+    /// Asset name of the DAO proposal NFT acting as the court.
+    court: AssetName,
   }
 }
 
@@ -218,15 +221,14 @@ pub type ResolverMint {
 
 /// Resolver: spending redeemer for an assertion UTxO.
 pub type AssertionSpend {
-  /// Challenge a pending assertion before its liveness window ends.
-  Dispute { output_index: Int }
-  /// Bind the DAO proposal (by its NFT name) that will decide the dispute.
-  /// The proposal must be created in the same transaction.
-  BindCourt { proposal: AssetName, output_index: Int }
+  /// Challenge a pending assertion before its liveness window ends, by
+  /// matching the market's bond and opening the court in the same
+  /// transaction: a contracts-library DAO poll named `proposal`.
+  Dispute { proposal: AssetName, output_index: Int }
   /// Pending and past liveness: the assertion stands and resolves the market.
   Finalize
-  /// The bound DAO proposal closed with a winner, which left a court
-  /// receipt: the ruling resolves the market.
+  /// The court's poll closed with a winner, which left a court receipt: the
+  /// ruling resolves the market.
   Rule
   /// The market was settled another way (or the window closed): return or
   /// forfeit bonds without touching the market.
