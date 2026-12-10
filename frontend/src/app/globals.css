@@ -1,0 +1,19 @@
+:root {
+  color-scheme: light;
+  --ground: #f1f0ec;
+  --ink: #141412;
+  --muted: #6b6a64;
+  --hairline: rgba(20, 20, 18, 0.1);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: system-ui, sans-serif;
+}

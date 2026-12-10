@@ -1,0 +1,22 @@
+# Frontend component (Next.js) — part of moiety.
+# Runs against Cardano preprod. Configure `frontend/.env.local` first
+# (copy `.env.example`; it needs a preprod provider key).
+
+# Install dependencies (once).
+install:
+    @[ -d node_modules ] || npm install --no-audit --no-fund
+
+# Start the app on http://localhost:3000 (PORT overrides).
+dev: install
+    @[ -f .env.local ] || { echo "frontend: create frontend/.env.local from .env.example (a preprod provider key is required)"; exit 1; }
+    npm run dev
+
+build: install
+    npm run build
+
+test: install
+    npm run typecheck
+    npm run test
+
+clean:
+    @rm -rf .next node_modules
