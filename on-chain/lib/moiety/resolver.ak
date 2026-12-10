@@ -15,6 +15,9 @@
 //// poll of the one dispute in the same transaction, or take a deposit (which
 //// also prunes its expired locks).
 ////
+//// A plain ada UTxO sent to this script can be spent only to create a new
+//// seat named after it (`OpenSeat`).
+////
 //// Every parameter comes from the market itself (bond, liveness, court
 //// window, treasury), so Settings has no say over a live market's
 //// resolution.
@@ -40,7 +43,8 @@ use contracts_library/dao/utils.{token_name_from_ref} as dao_utils
 use moiety/types.{
   Assert, AssertionDatum, AssertionSpend, CourtEffects, Dispute, Disputed,
   Finalize, ForfeitOf, Invalid, MarketDatum, MarketId, MarketSpend, NoWins,
-  Outcome, Pending, Resolve, ResolverMint, Retire, Rule, Withdraw, YesWins,
+  OpenSeat, Outcome, Pending, Resolve, ResolverMint, Retire, Rule, Withdraw,
+  YesWins,
 }
 use moiety/utils.{
   derive_id, ends_by, find_market, inputs_at, paid_with_tag, redeemer_of,
@@ -177,9 +181,21 @@ pub fn validate_assertion(
       and {
         retired,
         resolved_to(tx, market_policy, datum.market) == Some(ruling),
-        paid_with_tag(tx.outputs, winner(datum, disputer, ruling), tag) >= held,
+        decided(
+          tx,
+          datum,
+          disputer,
+          ruling,
+          terms_treasury(tx, market_policy, datum),
+          held,
+          id,
+          tag,
+        ),
       }
     }
+
+    // Seats are opened from plain UTxOs, never from an assertion.
+    OpenSeat -> False
 
     Withdraw -> {
       let terms = find_market(tx.reference_inputs, market_policy, datum.market)
@@ -197,7 +213,16 @@ pub fn validate_assertion(
                   paid_with_tag(tx.outputs, terms.treasury, receipt) >= held
                 }
               Disputed { disputer, .. } ->
-                paid_with_tag(tx.outputs, winner(datum, disputer, outcome), tag) >= held
+                decided(
+                  tx,
+                  datum,
+                  disputer,
+                  outcome,
+                  terms.treasury,
+                  held,
+                  id,
+                  tag,
+                )
             }
           // Never settled by the deadline.
           None -> and {
@@ -211,11 +236,16 @@ pub fn validate_assertion(
                     // The court ruled but nobody applied it in time: the
                     // ruling still decides who was right.
                     Some(ruling) ->
-                      paid_with_tag(
-                        tx.outputs,
-                        winner(datum, disputer, ruling),
+                      decided(
+                        tx,
+                        datum,
+                        disputer,
+                        ruling,
+                        terms.treasury,
+                        held,
+                        id,
                         tag,
-                      ) >= held
+                      )
                     // No receipt shown. Receipts are permanent, so a ruling
                     // that exists can be shown until the claim deadline;
                     // only after it do both sides take their own bond back.
@@ -237,6 +267,50 @@ pub fn validate_assertion(
       }
     }
   }
+}
+
+/// A dispute decided by a ruling or by the market's outcome: the side the
+/// truth agrees with gets its own bond back plus half of the other side's;
+/// the other half goes to the treasury. Losing a dispute always costs half a
+/// bond, so disputing one's own false claim buys nothing.
+fn decided(
+  tx: Transaction,
+  datum: AssertionDatum,
+  disputer: Address,
+  outcome: Outcome,
+  treasury: Address,
+  held: Int,
+  id: ByteArray,
+  tag: Data,
+) -> Bool {
+  let slashed = datum.bond / 2
+  let receipt: Data = ForfeitOf { assertion: id }
+  and {
+    paid_with_tag(tx.outputs, winner(datum, disputer, outcome), tag) >= held - slashed,
+    paid_with_tag(tx.outputs, treasury, receipt) >= slashed,
+  }
+}
+
+/// The treasury of the market being resolved in this transaction (the market
+/// UTxO is an input there, not a reference input).
+fn terms_treasury(
+  tx: Transaction,
+  market_policy: PolicyId,
+  datum: AssertionDatum,
+) -> Address {
+  expect Some(input) = list.find(
+    tx.inputs,
+    fn(input) {
+      input.output.address.payment_credential == Script(market_policy) && assets.quantity_of(
+        input.output.value,
+        market_policy,
+        datum.market,
+      ) == 1
+    },
+  )
+  expect InlineDatum(raw) = input.output.datum
+  expect terms: MarketDatum = raw
+  terms.treasury
 }
 
 /// Who takes the bonds when the truth is `outcome`.
@@ -350,6 +424,30 @@ pub fn receipt_ruling(
   }
 }
 
+/// Number of locks after which anyone may prune the seat with a deposit.
+pub const seat_prune_threshold = 16
+
+// ## Court seats
+
+/// Spending a plain ada UTxO at the resolver address: allowed only to create
+/// a court seat, the DAO stake position named after this very UTxO (the
+/// DAO's stake policy makes its owner this script, with no delegatee and no
+/// locks).
+pub fn validate_open_seat(
+  stake_policy: PolicyId,
+  own_ref: OutputReference,
+  tx: Transaction,
+) -> Bool {
+  expect Some(own_input) = list.find(
+    tx.inputs,
+    fn(input) { input.output_reference == own_ref },
+  )
+  and {
+    assets.without_lovelace(own_input.output.value) == assets.zero,
+    assets.quantity_of(tx.mint, stake_policy, token_name_from_ref(own_ref)) == 1,
+  }
+}
+
 // ## Authorization (withdraw-0)
 
 /// Approves the transaction only if everything in it that relies on this
@@ -397,10 +495,13 @@ pub fn validate_authorization(
   )
   let seat_ok = list.all(
     seat,
-    fn(pair) {
-      let (seat_ref, action) = pair
+    fn(seat_use) {
+      let (seat_ref, action, locks) = seat_use
       when action is {
-        Deposit -> True
+        // A deposit prunes the seat's expired locks. It is only allowed once
+        // enough locks have piled up, so nobody can churn the seat's UTxO
+        // block after block to stall the disputes built on it.
+        Deposit -> locks >= seat_prune_threshold
         CreateProposal ->
           // The poll this seat opens is named after the seat's input, and
           // it must be the poll of the one dispute in this transaction.
@@ -452,7 +553,7 @@ fn seat_inputs(
   stake_policy: PolicyId,
   own_hash: ScriptHash,
   tx: Transaction,
-) -> List<(OutputReference, StakeRedeemer)> {
+) -> List<(OutputReference, StakeRedeemer, Int)> {
   list.filter_map(
     tx.inputs,
     fn(input) {
@@ -462,7 +563,7 @@ fn seat_inputs(
         if position.owner == Script(own_hash) {
           expect Some(redeemer) = redeemer_of(tx, Spend(input.output_reference))
           expect action: StakeRedeemer = redeemer
-          Some((input.output_reference, action))
+          Some((input.output_reference, action, list.length(position.locks)))
         } else {
           None
         }

@@ -168,8 +168,10 @@ pub type ProtocolParams {
   bond: Int,
   /// POSIX ms an undisputed assertion must wait before it finalizes.
   liveness: Int,
-  /// POSIX ms a court needs to rule (at least the DAO's draft, voting and
-  /// tally lengths together).
+  /// POSIX ms reserved after liveness for a dispute's court: at least the
+  /// DAO's draft, voting and tally lengths together, plus the market's
+  /// liveness to apply the ruling, so a claim stays disputable for its whole
+  /// liveness window.
   court_window: Int,
   /// Shortest allowed gap between a market's resolve and claim deadlines.
   min_claim_window: Int,
@@ -233,6 +235,9 @@ pub type AssertionSpend {
   /// The market was settled another way (or the window closed): return or
   /// forfeit bonds without touching the market.
   Withdraw
+  /// Spend a plain ada UTxO at the resolver address to create a court seat:
+  /// a DAO stake position owned by the resolver, named after this UTxO.
+  OpenSeat
 }
 
 /// Court effect scripts are distinct per ruling so a poll's winner names it.

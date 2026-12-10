@@ -3,9 +3,12 @@ use cardano/assets.{PolicyId}
 use cardano/certificate.{Certificate}
 use cardano/transaction.{OutputReference, Transaction}
 use moiety/resolver.{
-  validate_assertion, validate_authorization, validate_mint, validate_publish,
+  validate_assertion, validate_authorization, validate_mint, validate_open_seat,
+  validate_publish,
 } as resolver_logic
-use moiety/types.{AssertionDatum, AssertionSpend, CourtEffects, ResolverMint}
+use moiety/types.{
+  AssertionDatum, AssertionSpend, CourtEffects, OpenSeat, ResolverMint,
+}
 
 /// Optimistic resolver with a contracts-library DAO court. Markets opt in by
 /// naming `Script(<this hash>)` as their resolver. Every parameter of a
@@ -28,16 +31,21 @@ validator resolver(
     own_ref: OutputReference,
     tx: Transaction,
   ) {
-    expect Some(datum) = datum
-    validate_assertion(
-      market_policy,
-      proposal_policy,
-      court,
-      datum,
-      redeemer,
-      own_ref,
-      tx,
-    )
+    when redeemer is {
+      OpenSeat -> validate_open_seat(stake_policy, own_ref, tx)
+      _ -> {
+        expect Some(datum) = datum
+        validate_assertion(
+          market_policy,
+          proposal_policy,
+          court,
+          datum,
+          redeemer,
+          own_ref,
+          tx,
+        )
+      }
+    }
   }
 
   withdraw(_redeemer: Data, credential: Credential, tx: Transaction) {

@@ -12,6 +12,7 @@ use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Redeemer, ScriptPurpose,
   Spend, Transaction,
 }
+use contracts_library/dao/locks.{Lock}
 use contracts_library/dao/types.{
   ClosePosition, CreateProposal, Deposit, Draft, ProposalDatum,
   ProposalThresholds, ProposalTimingConfig, StakePositionDatum, VoteProposal,
@@ -28,7 +29,7 @@ use moiety/fixtures.{
 }
 use moiety/resolver.{
   validate_assertion, validate_authorization, validate_mint, validate_publish,
-}
+} as resolver
 use moiety/types.{
   Assert, AssertionDatum, AssertionSpend, AssertionStatus, Dispute, Disputed,
   Finalize, ForfeitOf, Invalid, MarketDatum, NoWins, Outcome, Pending, Resolve,
@@ -422,6 +423,16 @@ test audit_m01_dispute_fails_stamped_in_the_future() fail {
   )
 }
 
+test dispute_fails_backdated() fail {
+  let early = assertion(
+    YesWins,
+    Disputed { disputer: disputer(), disputed_at: disputed_at - 1, court: poll },
+  )
+  dispute(
+    dispute_tx(early, 2 * bond + deposit, poll_output(poll, fresh_poll())),
+  )
+}
+
 test dispute_fails_after_liveness() fail {
   let t = standard_dispute()
   dispute(
@@ -708,16 +719,30 @@ fn receipt_input(ruling_script: ByteArray, name: ByteArray) -> Input {
   }
 }
 
+fn forfeit() -> Output {
+  pay_tagged(
+    treasury(),
+    from_lovelace(bond / 2),
+    ForfeitOf { assertion: assertion_id() },
+  )
+}
+
+/// A decided dispute: the winner takes its bond back plus half of the
+/// loser's, the treasury takes the other half.
 fn rule_tx(receipt: Input, outcome: Outcome, payee: Address) -> Transaction {
   let t = conclude_tx(
     disputed_yes(),
     2 * bond + deposit,
     outcome,
     payee,
-    2 * bond + deposit,
+    2 * bond + deposit - bond / 2,
     1_500_000,
   )
-  Transaction { ..t, reference_inputs: [receipt] }
+  Transaction {
+    ..t,
+    reference_inputs: [receipt],
+    outputs: list.concat(t.outputs, [forfeit()]),
+  }
 }
 
 test the_court_upholds_the_claim_and_pays_the_proposer() {
@@ -793,6 +818,62 @@ test rule_fails_with_a_receipt_away_from_its_court() fail {
     output: Output { ..receipt.output, address: key_address(mallory_key) },
   }
   spend(disputed_yes(), Rule, rule_tx(moved, NoWins, disputer()))
+}
+
+/// Losing a dispute always costs half a bond: without the treasury's half
+/// the ruling cannot be applied.
+test rule_fails_without_the_treasury_half() fail {
+  let t = rule_tx(receipt_input(court_no, poll), NoWins, disputer())
+  expect [market_out, payout, _] = t.outputs
+  spend(
+    disputed_yes(),
+    Rule,
+    Transaction { ..t, outputs: [market_out, payout] },
+  )
+}
+
+test rule_fails_paying_the_winner_the_whole_pot() fail {
+  let t = rule_tx(receipt_input(court_no, poll), NoWins, disputer())
+  expect [market_out, _, _] = t.outputs
+  spend(
+    disputed_yes(),
+    Rule,
+    Transaction {
+      ..t,
+      outputs: [
+        market_out,
+        pay_tagged(disputer(), from_lovelace(2 * bond + deposit), tag()),
+      ],
+    },
+  )
+}
+
+/// Disputing one's own false claim from a second address no longer refunds
+/// everything: when the court overturns the claim, the "disputer" side wins
+/// only half of the proposer's bond.
+test a_self_dispute_costs_half_a_bond() {
+  let sybil = key_address(mallory_key)
+  let own = assertion(
+    YesWins,
+    Disputed { disputer: sybil, disputed_at, court: poll },
+  )
+  let t = conclude_tx(
+    own,
+    2 * bond + deposit,
+    NoWins,
+    sybil,
+    2 * bond + deposit - bond / 2,
+    1_500_000,
+  )
+  spend(
+    own,
+    Rule,
+    Transaction {
+      ..t,
+      reference_inputs: [receipt_input(court_no, poll)],
+      outputs: list.concat(t.outputs, [forfeit()]),
+    },
+  )
 }
 
 test rule_fails_for_a_pending_assertion() fail {
@@ -885,7 +966,14 @@ test a_dispute_settled_elsewhere_pays_whoever_was_right() {
       disputed_yes(),
       2 * bond + deposit,
       [market_ref_input(Some(NoWins))],
-      [pay_tagged(disputer(), from_lovelace(2 * bond + deposit), tag())],
+      [
+        pay_tagged(
+          disputer(),
+          from_lovelace(2 * bond + deposit - bond / 2),
+          tag(),
+        ),
+        forfeit(),
+      ],
       1_300_000,
     ),
   )
@@ -913,7 +1001,14 @@ test a_ruling_nobody_applied_still_decides_the_bonds() {
       disputed_yes(),
       2 * bond + deposit,
       [market_ref_input(None), receipt_input(court_no, poll)],
-      [pay_tagged(disputer(), from_lovelace(2 * bond + deposit), tag())],
+      [
+        pay_tagged(
+          disputer(),
+          from_lovelace(2 * bond + deposit - bond / 2),
+          tag(),
+        ),
+        forfeit(),
+      ],
       resolve_deadline + 1,
     ),
   )
@@ -1062,6 +1157,21 @@ fn seat_ref() -> OutputReference {
 }
 
 fn seat_input() -> Input {
+  seat_with_locks([])
+}
+
+fn some_locks(n: Int) -> List<Lock> {
+  if n <= 0 {
+    []
+  } else {
+    [
+      Lock { proposal_id: "p", unlock_time: 0, stake: 1000 },
+      ..some_locks(n - 1)
+    ]
+  }
+}
+
+fn seat_with_locks(locks: List<Lock>) -> Input {
   Input {
     output_reference: seat_ref(),
     output: Output {
@@ -1073,7 +1183,7 @@ fn seat_input() -> Input {
         StakePositionDatum {
           owner: Script(resolver_hash),
           delegatee: None,
-          locks: [],
+          locks,
         },
       ),
       reference_script: None,
@@ -1158,16 +1268,94 @@ test the_seat_never_withdraws_its_stake() fail {
   authorize(seat_dispute_tx(data(dao.Withdraw { amount: 1 }), seat_poll()))
 }
 
-/// A deposit only adds stake and prunes expired locks: anyone may top the
-/// seat up.
-test anyone_may_deposit_into_the_seat() {
+/// A deposit only adds stake and prunes expired locks: once enough locks
+/// have piled up, anyone may top the seat up.
+test anyone_may_prune_a_seat_with_many_locks() {
   authorize(
     Transaction {
       ..tx(),
-      inputs: [seat_input()],
+      inputs: [seat_with_locks(some_locks(resolver.seat_prune_threshold))],
       redeemers: [redeemer(Spend(seat_ref()), data(Deposit))],
     },
   )
+}
+
+/// Churning the seat's UTxO every block would stall the disputes built on
+/// it: a deposit into a seat with few locks is refused.
+test nobody_can_churn_a_seat_with_few_locks() fail {
+  authorize(
+    Transaction {
+      ..tx(),
+      inputs: [seat_with_locks(some_locks(resolver.seat_prune_threshold - 1))],
+      redeemers: [redeemer(Spend(seat_ref()), data(Deposit))],
+    },
+  )
+}
+
+test the_seat_never_cosigns() fail {
+  authorize(
+    seat_dispute_tx(data(dao.CosignProposal { proposal_id: poll }), seat_poll()),
+  )
+}
+
+test the_seat_is_never_delegated() fail {
+  authorize(
+    seat_dispute_tx(
+      data(dao.DelegateTo { delegatee: Some(VerificationKey(mallory_key)) }),
+      seat_poll(),
+    ),
+  )
+}
+
+// ## Opening a seat
+
+fn open_seat_tx(value: Assets, minted: ByteArray) -> Transaction {
+  Transaction {
+    ..tx(),
+    inputs: [
+      Input {
+        output_reference: out_ref(9, 5),
+        output: Output {
+          address: script_address(resolver_hash),
+          value,
+          datum: NoDatum,
+          reference_script: None,
+        },
+      },
+    ],
+    mint: from_asset(stake_policy, minted, 1),
+  }
+}
+
+test a_plain_utxo_opens_a_seat_named_after_it() {
+  resolver.validate_open_seat(
+    stake_policy,
+    out_ref(9, 5),
+    open_seat_tx(from_lovelace(2_000_000), token_name_from_ref(out_ref(9, 5))),
+  )
+}
+
+test a_plain_utxo_cannot_be_taken_without_opening_its_seat() fail {
+  resolver.validate_open_seat(
+    stake_policy,
+    out_ref(9, 5),
+    open_seat_tx(from_lovelace(2_000_000), token_name_from_ref(out_ref(9, 6))),
+  )
+}
+
+test a_utxo_holding_tokens_cannot_open_a_seat() fail {
+  resolver.validate_open_seat(
+    stake_policy,
+    out_ref(9, 5),
+    open_seat_tx(
+      from_lovelace(2_000_000) |> assets.add(fixtures.usdm_policy, "USDM", 5),
+      token_name_from_ref(out_ref(9, 5)),
+    ),
+  )
+}
+
+test an_assertion_is_never_spent_to_open_a_seat() fail {
+  spend(pending_yes(), types.OpenSeat, tx())
 }
 
 // ## Certificates
