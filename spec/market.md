@@ -32,8 +32,14 @@ transactions need from Settings was copied into its datum at creation.
 | `settings_token_name` | `AssetName` | Asset name of the Settings NFT. |
 
 The script hash `market_policy` is the policy id of every market NFT and the
-payment credential of every market UTxO. Constants used: `max_fee_bps = 1000`
-(`utils.max_fee_bps`).
+payment credential of every market UTxO. Constants used (`utils.ak`):
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `max_fee_bps` | `1000` | Highest fee: 10% of a winning payout. |
+| `min_bond` | `1_000_000` (lovelace) | Lowest bond a market can carry. |
+| `min_liveness` | `10_000` (ms) | Shortest liveness a market can carry. |
+| `min_claim_window` | `10_000` (ms) | Lowest Settings `min_claim_window` under which markets can be created. |
 
 ## 3. Tokens
 
@@ -65,13 +71,13 @@ id `derive_id(seed)` of the seed UTxO spent at creation.
 | `collateral` | `AssetClass` | The asset backing shares. | Lovelace `("", "")`, or a 28-byte policy with a name of at most 32 bytes. |
 | `unit` | `Int` | Collateral base units paid per winning share. | `unit > 0` and `unit` even. |
 | `close_time` | `Int` (ms) | Complete sets can be minted only by a transaction that ends by this instant. | The creating transaction ends by `close_time`; `close_time < resolve_deadline`; `resolve_deadline − close_time > liveness + court_window`. |
-| `resolve_deadline` | `Int` (ms) | The resolver may act only by this instant. A market unresolved after it is `Invalid`. | `resolve_deadline < claim_deadline`; `claim_deadline − resolve_deadline >= min_claim_window` (Settings), with Settings `min_claim_window >= 0`. |
+| `resolve_deadline` | `Int` (ms) | The resolver may act only by this instant. A market unresolved after it is `Invalid`. | `resolve_deadline < claim_deadline`; `claim_deadline − resolve_deadline >=` Settings `min_claim_window`, which must itself be at least the constant `min_claim_window` (10 s). |
 | `claim_deadline` | `Int` (ms) | After this instant the market's vaults can be swept to the market's `treasury`. | See `resolve_deadline`. |
 | `resolver` | `Credential` | Who declares the outcome: a key, or a script (a multisig, a DAO, a smart wallet, or the Moiety resolver). | `VerificationKey(h)` or `Script(h)` with `h` of 28 bytes. |
 | `fee_bps` | `Int` | Fee on winning payouts, in basis points of 10000. | Equal to Settings `fee_bps`; `0 <= fee_bps <= 1000`. |
 | `treasury` | `Address` | Receives this market's sweeps and forfeited bonds. | Equal to Settings `treasury`; well formed (see below). |
-| `bond` | `Int` (lovelace) | The exact bond of an assertion, and of a dispute, about this market. | Equal to Settings `bond`; `bond > 0`. |
-| `liveness` | `Int` (ms) | How long an undisputed assertion about this market waits before it can finalize. | Equal to Settings `liveness`; `liveness > 0`. |
+| `bond` | `Int` (lovelace) | The exact bond of an assertion, and of a dispute, about this market. | Equal to Settings `bond`; `bond >= min_bond` (1 ada). |
+| `liveness` | `Int` (ms) | How long an undisputed assertion about this market waits before it can finalize. | Equal to Settings `liveness`; `liveness >= min_liveness` (10 s). |
 | `court_window` | `Int` (ms) | Time reserved after the liveness window for a disputed assertion's court. | Equal to Settings `court_window`; `court_window >= 0`. |
 | `outcome` | `Option<Outcome>` | `None` until resolved; then `Some(o)`, never changed again. | `None`. |
 
@@ -82,8 +88,9 @@ credential hash and either no stake credential or an inline stake credential
 with a 28-byte hash (no stake pointer).
 
 The sanity checks on `fee_bps`, `treasury`, `bond`, `liveness`,
-`court_window` and `min_claim_window` hold whatever Settings says: a Settings
-value outside them blocks market creation rather than reaching a market.
+`court_window`, and on Settings `min_claim_window` and `creation_fee`
+(`creation_fee >= 0`), hold whatever Settings says: a Settings value outside
+them blocks market creation rather than reaching a market.
 
 ### 4.2 Redeemers
 
@@ -127,8 +134,8 @@ Creates the market NFT and the market UTxO, and pays the creation fee.
 | **Validity range** | Ends by the new datum's `close_time`. |
 | **Constraints** | Settings `paused` is `False`. The datum's `fee_bps`, `treasury`, `bond`, `liveness` and `court_window` equal the Settings values of the same name, and every check of §4.1 holds, including the windows against Settings `min_claim_window`. |
 
-The creation fee is lovelace only. When `creation_fee <= 0`, no fee output is
-needed.
+The creation fee is lovelace only; Settings `creation_fee` must be at least
+0. When it is 0, no fee output is needed.
 
 ### 5.2 Resolve market
 
@@ -177,7 +184,7 @@ UTxO being spent (resolved) in the same transaction.
 | I2 | **NFT custody.** The market UTxO is created at the canonical market address with only ada and the NFT; only a UTxO holding exactly one token under `market_policy` can be resolved, and its continuation keeps the same address and the same non-ada value, with no reference script. | `create_fails_at_a_franken_address`, `create_fails_with_dust_in_the_market_utxo`, `resolve_fails_moving_the_nft_away`, `resolve_fails_to_a_franken_continuation`, `resolve_keeps_the_canonical_address`, `resolve_fails_for_a_utxo_without_the_market_nft` |
 | I3 | **Well-formed terms.** A created market has `outcome = None`, a 32-byte question, a valid collateral asset, a positive even unit, and a resolver with a 28-byte hash. | `create_market_with_token_collateral`, `create_fails_with_odd_unit`, `create_fails_with_zero_unit`, `create_fails_with_outcome_preset`, `create_fails_with_short_question_hash`, `create_fails_with_malformed_resolver`, `create_fails_with_malformed_collateral` |
 | I4 | **Settings snapshot.** A market's `fee_bps`, `treasury`, `bond`, `liveness` and `court_window` equal the Settings values at creation. They never change afterwards (I9), so later Settings changes never reach a live market. | `create_fails_with_fee_different_from_settings`, `create_fails_with_a_treasury_other_than_settings`, `create_fails_with_a_bond_other_than_settings`, `create_fails_with_a_liveness_other_than_settings`, `create_fails_with_a_court_window_other_than_settings` |
-| I5 | **Sane values whatever Settings says.** `0 <= fee_bps <= 1000`, `treasury` well formed, `bond > 0`, `liveness > 0`, `court_window >= 0`, and Settings `min_claim_window >= 0`; otherwise no market can be created. | `create_fails_with_fee_above_cap`, `create_fails_with_a_malformed_treasury`, `create_fails_when_settings_carry_a_zero_bond`, `create_fails_when_settings_carry_a_zero_liveness` |
+| I5 | **Floors whatever Settings says.** `0 <= fee_bps <= 1000`, `treasury` well formed, `bond >= min_bond`, `liveness >= min_liveness`, `court_window >= 0`, Settings `min_claim_window >= min_claim_window` (the constant) and Settings `creation_fee >= 0`; otherwise no market can be created. | `create_fails_with_fee_above_cap`, `create_fails_with_a_malformed_treasury`, `create_fails_when_settings_carry_a_zero_bond`, `create_fails_when_settings_carry_a_zero_liveness`, `create_fails_with_a_bond_below_the_floor`, `create_fails_with_a_liveness_below_the_floor`, `create_fails_when_settings_carry_a_tiny_claim_window`, `create_fails_when_settings_carry_a_negative_creation_fee`, `create_at_the_floors` |
 | I6 | **Room for resolution and for claims.** At creation `close_time < resolve_deadline < claim_deadline`, `resolve_deadline − close_time > liveness + court_window`, and `claim_deadline − resolve_deadline >= min_claim_window`. | `create_fails_with_deadlines_out_of_order`, `create_fails_when_the_resolve_window_cannot_fit_a_court`, `create_with_the_shortest_window_that_fits_a_court`, `create_fails_with_a_short_claim_window` |
 | I7 | **Creation is gated by Settings.** Creation requires the Settings reference input, `paused = False`, and a creation fee paid to the Settings treasury under this market's tag. | `create_fails_while_paused`, `create_fails_without_settings_reference`, `create_fails_without_creation_fee`, `create_fails_with_fee_tagged_for_another_market`, `create_fails_with_untagged_fee` |
 | I8 | **Created before close.** The creating transaction ends by `close_time`. | `create_fails_after_close` |
@@ -209,7 +216,7 @@ down** (create contention).
 | Double satisfaction of the creation fee: one payment counted for two markets, or an untagged payment. | steal (from the treasury) | One market per transaction (I1), and the fee must be tagged `CreationFee { market }` (I7). | `create_fails_with_fee_tagged_for_another_market`, `create_fails_with_untagged_fee`, `create_fails_without_creation_fee` |
 | Double satisfaction of the continuation: resolve two markets into one output. | steal | Each continuation must carry its input's non-ada value, i.e. its own market NFT. | no test |
 | Settings tampering by the operator: change the fee, the treasury, the bond, the liveness or the court window of a live market, or block its resolution by pausing or closing Settings. | steal, halt | All five values are copied into the datum at creation and never change; the windows are checked at creation (I4, I6, I9); `Resolve` never reads Settings (I12). Pause and Settings only gate creation (I7). | `create_fails_with_fee_different_from_settings`, `create_fails_with_a_treasury_other_than_settings`, `create_fails_with_a_bond_other_than_settings`, `create_fails_while_paused`, `resolve_yes_by_the_resolver_key` |
-| Settings carrying values that would break new markets: a fee above the cap, a malformed treasury, a zero bond or liveness. | steal, halt | Sanity checks at creation, whatever Settings says (I5). | `create_fails_with_fee_above_cap`, `create_fails_with_a_malformed_treasury`, `create_fails_when_settings_carry_a_zero_bond`, `create_fails_when_settings_carry_a_zero_liveness` |
+| Settings carrying values that would break new markets: a fee above the cap, a malformed treasury, a bond or liveness so small that resolution becomes free or undisputable, a claim window of almost nothing, a negative creation fee. | steal, halt | Floors checked at creation, whatever Settings says (I5). | `create_fails_with_fee_above_cap`, `create_fails_with_a_malformed_treasury`, `create_fails_with_a_bond_below_the_floor`, `create_fails_with_a_liveness_below_the_floor`, `create_fails_when_settings_carry_a_tiny_claim_window`, `create_fails_when_settings_carry_a_negative_creation_fee` |
 | A market whose resolve window cannot fit liveness plus a court, so it can only end `Invalid`; or whose claim window leaves winners no time before a sweep. | halt, steal | Window checks at creation (I6). | `create_fails_when_the_resolve_window_cannot_fit_a_court`, `create_fails_with_a_short_claim_window` |
 | Settings substitution: present another Settings-like UTxO. | steal | Settings is located by the policy id and NFT name fixed as validator parameters (README §3.1). | `create_fails_without_settings_reference` |
 | "One withdraw-0 satisfies every check": a script resolver's single withdrawal authorizes every market in the transaction that names it. | steal | The market accepts any authorizing withdrawal; the script resolver must check every resolution it approves. The Moiety resolver does ([`resolver.md`](resolver.md) I11). | `resolve_by_a_script_resolver_withdrawal`, `refuses_a_second_market_riding_on_one_assertion` |
@@ -232,13 +239,15 @@ down** (create contention).
 - **The creator chooses the windows** within the bounds of §4.1:
   `close_time` no earlier than the creating transaction's upper bound, a
   resolution window longer than `liveness + court_window`, and a claim window
-  of at least `min_claim_window`. Whether `court_window` is long enough for
-  the DAO court to decide a dispute depends on the DAO's settings, which no
-  Moiety validator compares with it ([`resolver.md`](resolver.md) §9).
+  of at least the Settings `min_claim_window`. Whether `court_window` is long
+  enough for the DAO court to decide a dispute depends on the DAO's settings,
+  which no Moiety validator compares with it; disputes check the DAO's
+  timing against `resolve_deadline` instead ([`resolver.md`](resolver.md)
+  §10).
 - **Settings is needed to create markets.** If the Settings UTxO is closed
   (the Settings applier can close it, burning its NFT for good), no market can
-  ever be created again; existing markets are unaffected. A Settings `fee_bps`
-  outside `[0, 1000]` blocks every creation. The creation fee goes to the
+  ever be created again; existing markets are unaffected. A Settings value
+  outside the floors of I5 blocks every creation. The creation fee goes to the
   treasury in Settings at creation, which is also the treasury the market
   keeps.
 - **UTxOs at the market address without a market NFT** can be created by

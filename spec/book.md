@@ -14,9 +14,10 @@ by recreating it at the same address with the same terms and moving shares
 and collateral at the order's price or better for the maker. There is no
 batcher and no operator. The maker **cancels** to take everything back.
 
-The book reads an order's market only to stop trading once the market is
-settled: a fill needs the market unresolved and a validity range ending by
-its `resolve_deadline`. It knows nothing about minting or Settings, and the
+The book reads an order's market for two things: a fill needs the market
+unresolved, with a validity range ending by its `resolve_deadline`, and the
+order must quote its prices in the market's collateral. It knows nothing
+about minting or Settings, and the
 shares policy knows nothing about orders. Trades that need a mint or a burn
 (for example matching a YES bid with a NO bid) are built by putting ordinary
 fills and a shares settlement in the same transaction (§5.4).
@@ -49,7 +50,7 @@ fill.
 | `market` | `MarketId` | The market whose share is traded; a fill needs this market's UTxO as a reference input. |
 | `side` | `Side` | `Yes` or `No`: the share traded is `(shares_policy, share_name(side, market))` ([`shares.md`](shares.md) §3). |
 | `kind` | `OrderKind` | `Bid`: the maker buys shares, paying collateral. `Ask`: the maker sells shares, receiving collateral. |
-| `collateral` | `AssetClass` | The asset prices are quoted in. Not compared with the market's collateral. |
+| `collateral` | `AssetClass` | The asset prices are quoted in. Fills require it to equal the market's `collateral`. |
 | `price` | `Int` | Collateral base units per share. Fills require `price > 0`. |
 | `expires` | `Int` (ms) | Fills require a validity range that ends by this instant. |
 | `previous` | `Option<OutputReference>` | The order input this UTxO continues, set by each fill. Unconstrained at placement (`None` by convention). |
@@ -98,7 +99,8 @@ order can only be cancelled.
 
 No script runs, so nothing is checked on-chain. A usable order is an output at
 a `Script(book_hash)` address with an inline `OrderDatum` naming an existing
-market, `price > 0`, holding the offered asset (collateral for a bid, the
+market, quoted in that market's collateral, with `price > 0`, holding the
+offered asset (collateral for a bid, the
 share for an ask) and enough ada for its minimum UTxO value. An output there
 without a datum can never be spent, not even by its owner.
 
@@ -117,7 +119,7 @@ policy) run as usual.
 | **Withdrawals** | None required. |
 | **Signatories** | None required. Anyone may fill. |
 | **Validity range** | Ends by `expires` and by `terms.resolve_deadline`. |
-| **Constraints** | `price > 0`; `terms.outcome = None`. |
+| **Constraints** | `price > 0`; `terms.outcome = None`; `datum.collateral = terms.collateral`. |
 
 | `kind` | Share movement | Collateral movement |
 |---|---|---|
@@ -188,10 +190,11 @@ its own continuation.
 | I4 | **Continuation identity.** A fill produces exactly one continuation, recognised by its datum, which equals the spent datum except that `previous` names the spent input; it stays at the same address (stake credential included) and has no reference script. | `fill_fails_rewriting_the_price`, `fill_fails_hijacking_the_owner`, `fill_fails_moving_the_order_to_a_franken_address`, `fill_fails_without_a_continuation`, `two_identical_orders_cannot_share_one_continuation` (reference script: no test) |
 | I5 | **Expiry.** Fills need a range ending by `expires`. | `fill_fails_after_expiry` |
 | I6 | **Trading stops at settlement.** A fill needs the order's market as a reference input, unresolved, and a range ending by its `resolve_deadline`; between `close_time` and settlement, orders still trade. | `fill_fails_after_the_market_is_resolved`, `fill_fails_past_the_resolve_deadline`, `fill_fails_without_the_market_reference`, `fill_after_close_before_resolution_still_trades` |
-| I7 | **Positive price.** An order with `price <= 0` can never be filled. | `a_zero_price_order_is_never_fillable` |
-| I8 | **Cancel authorization.** Only the owner credential cancels: its key signature, or its script's withdrawal. Cancelling reads no market. | `owner_cancels`, `stranger_cannot_cancel`, `a_script_owner_cancels_through_its_withdrawal` |
-| I9 | **Composition with the shares policy.** Opposite bids are matched by minting complete sets; the matcher keeps at most the spread, and the vaults receive a full unit per set. | `opposite_bids_match_by_minting_a_complete_set`, `a_matcher_may_subsidise_bids_below_one_unit`, `the_matcher_cannot_take_more_than_the_spread` |
-| I10 | **Composability.** A fill asserts only about its own input, its one continuation (found by datum), its market's reference input and the validity range; a cancel only about the owner's authorization. Neither asserts the number of inputs or outputs, or unrelated value. | by construction; `opposite_bids_match_by_minting_a_complete_set` |
+| I7 | **Quoted in the market's collateral.** A fill needs the order's `collateral` to equal its market's `collateral`. | `fill_fails_for_an_order_quoting_another_collateral`, `bid_in_usdm_keeps_its_ada_deposit` |
+| I8 | **Positive price.** An order with `price <= 0` can never be filled. | `a_zero_price_order_is_never_fillable` |
+| I9 | **Cancel authorization.** Only the owner credential cancels: its key signature, or its script's withdrawal. Cancelling reads no market. | `owner_cancels`, `stranger_cannot_cancel`, `a_script_owner_cancels_through_its_withdrawal` |
+| I10 | **Composition with the shares policy.** Opposite bids are matched by minting complete sets; the matcher keeps at most the spread, and the vaults receive a full unit per set. | `opposite_bids_match_by_minting_a_complete_set`, `a_matcher_may_subsidise_bids_below_one_unit`, `the_matcher_cannot_take_more_than_the_spread` |
+| I11 | **Composability.** A fill asserts only about its own input, its one continuation (found by datum), its market's reference input and the validity range; a cancel only about the owner's authorization. Neither asserts the number of inputs or outputs, or unrelated value. | by construction; `opposite_bids_match_by_minting_a_complete_set` |
 
 ## 7. Threat model
 
@@ -209,21 +212,21 @@ block use, slow down.
 | Franken address: move the order to an address carrying the attacker's stake credential. | steal | The continuation keeps the spent order's full address (I4). | `fill_fails_moving_the_order_to_a_franken_address` |
 | Stale fills: fill after the maker's deadline, or against an earlier state of the order. | steal | `expires` is read from the upper bound (I5). An earlier state is a spent output, which the ledger refuses to spend again; each continuation names its predecessor in `previous`. | `fill_fails_after_expiry` |
 | Stale fills after settlement: sell losing shares into a resting bid, or buy winning shares from a resting ask at its old price, once the outcome is known or the market has timed out. | steal | A fill needs the market unresolved and a range ending by its `resolve_deadline` (I6). | `fill_fails_after_the_market_is_resolved`, `fill_fails_past_the_resolve_deadline`, `fill_fails_without_the_market_reference` |
-| Fill an order whose price is zero or negative for free. | steal | `price > 0` (I7). | `a_zero_price_order_is_never_fillable` |
+| Fill an order quoted in an asset other than its market's collateral, for example one worth far less per base unit. | steal | The order's `collateral` must equal the market's (I7). | `fill_fails_for_an_order_quoting_another_collateral` |
+| Fill an order whose price is zero or negative for free. | steal | `price > 0` (I8). | `a_zero_price_order_is_never_fillable` |
 | Token dust or a reference script added to an order by a taker, making its later spends larger. | block use | `rest` must be unchanged, so no token can be added; no reference script on the continuation (I3, I4). | `fill_fails_taking_an_unrelated_token` (same equality) |
-| Cancel someone else's order. | steal | `is_authorized(owner, …)` (I8). | `stranger_cannot_cancel` |
+| Cancel someone else's order. | steal | `is_authorized(owner, …)` (I9). | `stranger_cannot_cancel` |
 | "One withdraw-0 satisfies every check": one withdrawal of a script owner authorizes cancelling all of that owner's orders in the transaction. | steal | The owner's script decides what it approves; the book accepts any authorizing withdrawal. | `a_script_owner_cancels_through_its_withdrawal` |
 | A matcher keeps more than the spread of a mint-match. | steal | Each bid pays at most its price (I1) and the shares policy needs a full unit per set in the vaults ([`shares.md`](shares.md) I2). | `the_matcher_cannot_take_more_than_the_spread` |
-| Trap an order: make it unfillable and uncancellable. | block use | Cancel reads nothing but the owner's authorization (I8). | `owner_cancels` |
+| Trap an order: make it unfillable and uncancellable. | block use | Cancel reads nothing but the owner's authorization (I9). | `owner_cancels` |
 | Contention on one order: repeated tiny fills force other takers to rebuild. | slow down, block others | Contention is per order only; each fill pays the maker its price. No minimum fill size is enforced. | by construction |
 | Pausing the protocol to trap orders. | halt | The book reads no Settings; fills and cancels work regardless. | by construction |
 
 ## 8. Assumptions and known limits
 
-- **Pricing is the maker's business.** The book does not check that
-  `collateral` is the market's collateral, or that `price` is sensible for the
-  market's `unit`; a maker can misprice their own order. It reads the market
-  only for its outcome and `resolve_deadline`.
+- **Pricing is the maker's business.** The book checks that an order is
+  quoted in the market's collateral, not that its `price` is sensible for the
+  market's `unit`; a maker can misprice their own order.
 - **Trading stops at settlement, not at close.** Orders stay fillable after
   `close_time`, until the market is resolved or its `resolve_deadline` is
   reached; makers who want to stop earlier set `expires` accordingly.
@@ -233,7 +236,8 @@ block use, slow down.
   spread them over several addresses.
 - **Placement is not validated.** An order without a datum is locked for
   good. An order whose value does not match its datum, whose `price` is not
-  positive, or whose `market` does not exist, can only be cancelled.
+  positive, whose `market` does not exist, or whose `collateral` is not that
+  market's, can only be cancelled.
 - **Proceeds stay in the order** until the owner cancels; `Cancel` takes the
   whole UTxO at once.
 - **Minimum UTxO value.** A continuation must still meet the ledger's minimum

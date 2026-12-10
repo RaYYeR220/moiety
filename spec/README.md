@@ -32,10 +32,11 @@ It keeps settlement and pricing apart, following the conditional-token design:
 - **An optimistic resolver with a DAO court.** A market may name the Moiety
   resolver script as its resolver. Anyone may then assert an outcome with the
   market's bond; an assertion nobody disputes during its liveness window
-  stands. A dispute locks the same bond and is taken to a poll of a
-  contracts-library DAO, created in the transaction that binds it to the
-  dispute, whose three options are three court ruling scripts. The winning
-  ruling script leaves a permanent receipt, which resolves the market.
+  stands. A dispute locks the same bond and, in the same transaction, opens
+  its court: a poll of a contracts-library DAO whose three options are three
+  court ruling scripts. The protocol owns DAO stake positions, court seats,
+  that can open such a poll for any disputer. The winning ruling script leaves
+  a permanent receipt, which resolves the market.
 
 A market still unresolved after its `resolve_deadline` is treated as
 `Invalid` by the shares policy. After its `claim_deadline`, whatever remains
@@ -57,7 +58,7 @@ disputable assertion decided by a DAO poll.
 | `market` | mint, spend | `settings_policy`, `settings_token_name` | Market NFTs and market UTxOs | [`market.md`](market.md) |
 | `shares` | mint, spend | `market_policy`, `settings_policy`, `settings_token_name` | YES/NO shares and collateral vaults | [`shares.md`](shares.md) |
 | `book` | spend | `market_policy`, `shares_policy` | Resting orders | [`book.md`](book.md) |
-| `resolver` | mint, spend, withdraw, publish | `market_policy`, `proposal_policy`, `court: CourtEffects` | Assertion NFTs, assertion UTxOs, and the withdraw-0 that authorizes resolutions | [`resolver.md`](resolver.md) |
+| `resolver` | mint, spend, withdraw, publish | `market_policy`, `proposal_policy`, `stake_policy`, `court: CourtEffects` | Assertion NFTs, assertion UTxOs, and the withdraw-0 that authorizes resolutions and court seat actions | [`resolver.md`](resolver.md) |
 | `court` | mint, withdraw, spend, publish | `proposal_policy`, `_ruling: Ruling` | One DAO effect script per ruling (three instances) and its permanent receipts | [`resolver.md`](resolver.md) §8 |
 
 Every validator also has an `else` handler that fails, so any purpose not
@@ -75,6 +76,7 @@ withdraw handler). The names used throughout this specification are:
 | `resolver_hash` | hash of `resolver` |
 | `court.yes_wins`, `court.no_wins`, `court.invalid` | hashes of `court(proposal_policy, YesWins)`, `court(proposal_policy, NoWins)`, `court(proposal_policy, Invalid)` |
 | `proposal_policy` | hash of the contracts-library DAO proposal validator, which is also its proposal NFT policy |
+| `stake_policy` | hash of the contracts-library DAO stake validator, where DAO stake positions (and court seats) live |
 | `settings_policy`, `settings_token_name` | policy id and NFT name of the contracts-library Settings instance |
 
 Parameters form a chain: each hash depends on every hash before it.
@@ -89,6 +91,7 @@ flowchart LR
     M --> R[resolver]
     P["DAO proposal<br/>validator"] --> C["court x3<br/>(one per ruling)"]
     P --> R
+    K["DAO stake<br/>validator"] --> R
     C --> R
 ```
 
@@ -151,12 +154,15 @@ creation and share minting fail and every other action is unaffected (§6).
 ### 3.2 Pluggable authorization
 
 `authorization.is_authorized(credential, extra_signatories, withdrawals)`
-decides two things:
+decides:
 
 - whether a market's `resolver` authorizes its `Resolve`
   ([`market.md`](market.md) §5.2);
 - whether an order's `owner` authorizes its `Cancel` ([`book.md`](book.md)
-  §5.3).
+  §5.3);
+- inside the contracts-library DAO, whether a stake position's `owner`
+  authorizes an action; for a court seat, the owner is the resolver
+  ([`resolver.md`](resolver.md) §9).
 
 A `VerificationKey(h)` credential is satisfied when `h` is among the
 transaction's `extra_signatories`. A `Script(h)` credential is satisfied when
@@ -170,13 +176,19 @@ itself decide what it approves. The Moiety resolver does
 ### 3.3 DAO court
 
 The resolver's court is a contracts-library **DAO** (specified in the
-library's `docs/dao/spec.md`). Moiety uses three of its pieces:
+library's `docs/dao/spec.md`). Moiety uses four of its pieces:
 
-- **Proposal creation.** `BindCourt` requires a new proposal (poll) to be
-  minted in the binding transaction, under the DAO's own creation rules, and
+- **Proposal creation.** `Dispute` requires a new proposal (poll) to be
+  minted in the disputing transaction, under the DAO's own creation rules, and
   reads its output: status `Draft`, `results` equal to
-  `[court.yes_wins, court.no_wins, court.invalid]` in that order, and
-  `start_time` not before the dispute.
+  `[court.yes_wins, court.no_wins, court.invalid]` in that order,
+  `start_time` equal to the dispute's time, and draft, voting and tally phases
+  that leave a liveness window before the market's `resolve_deadline`.
+- **Stake positions.** Creating a poll takes a stake position with enough
+  stake. A disputer can use their own, or a **court seat**: a stake position
+  owned by `Script(resolver_hash)`, which the resolver's withdraw-0 allows
+  only to open the poll of the one dispute in the same transaction, or to
+  take a deposit.
 - **Proposal closure.** The DAO's `EndProposal { winner: Some(effect) }`
   requires the winning effect's withdrawal; the DAO checks the declared winner
   against the tally.
@@ -223,7 +235,17 @@ stateDiagram-v2
 
 When the resolver is the Moiety resolver, `Resolve` happens inside the
 `Finalize` or `Rule` transaction of an assertion; [`resolver.md`](resolver.md)
-§4 has that state machine.
+§4 has that state machine. In outline:
+
+```mermaid
+flowchart LR
+    A["Assert<br/>(market bond)"] -->|no dispute by liveness_end| F["Finalize<br/>resolves the market"]
+    A -->|dispute by liveness_end| D["Dispute<br/>(same bond; opens the DAO poll,<br/>own stake or a court seat)"]
+    D --> V["DAO draft, vote, tally"]
+    V -->|EndProposal with a winner| Rc["receipt minted<br/>by the winning ruling script"]
+    Rc --> Ru["Rule<br/>resolves the market"]
+    V -->|no winner| W["Withdraw after claim_deadline<br/>(each bond returned)"]
+```
 
 ## 5. Conventions
 
@@ -317,13 +339,17 @@ These follow from the per-validator invariants cited.
   sweeping vaults, resolving markets, filling and cancelling orders, and every
   resolver and court action read no Settings and ignore `paused`
   ([`market.md`](market.md) I12, [`shares.md`](shares.md) I4, I5, I11,
-  [`resolver.md`](resolver.md) I13).
+  [`resolver.md`](resolver.md) I14).
 - **Terms are fixed when exposure starts.** A market's fee, treasury, bond,
   liveness and court window are fixed when it is created; an assertion's bond
   and liveness end are fixed when it is made. Later Settings changes reach
   neither ([`market.md`](market.md) I4, I9, [`resolver.md`](resolver.md) I2).
 - **No trading on a known outcome.** Orders stop filling once their market is
-  resolved or past its `resolve_deadline` ([`book.md`](book.md) I6).
+  resolved or past its `resolve_deadline`, and they trade only in the
+  market's collateral ([`book.md`](book.md) I6, I7).
+- **Anyone can dispute.** A dispute needs a DAO stake position to open its
+  court; court seats lend theirs to any disputer, and can do nothing else
+  ([`resolver.md`](resolver.md) I5, I12).
 
 ## 7. Documents
 
