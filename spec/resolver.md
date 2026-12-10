@@ -21,8 +21,9 @@ two ways:
   contracts-library DAO poll whose three options are the three court ruling
   scripts. When the poll is ended with a winning ruling script, that script
   mints a permanent **receipt** named after the poll. Anyone can then
-  **rule**: the market is resolved to the receipt's ruling, and the side the
-  ruling agrees with takes both bonds.
+  **rule**: the market is resolved to the receipt's ruling. The side the
+  ruling agrees with takes back its own bond plus half of the other side's;
+  the other half goes to the market's treasury.
 
 An assertion that will not finalize or be ruled on is **withdrawn**: its
 bonds are graded against the market's recorded outcome, or, for a market
@@ -32,7 +33,8 @@ Opening a DAO poll needs a DAO stake position. So that any watcher can
 dispute without one, the protocol owns **court seats**: DAO stake positions
 whose owner is `Script(resolver_hash)`. The resolver's withdraw-0 lets a seat
 do exactly two things: open the poll of the one dispute in the same
-transaction, or take a deposit (§9).
+transaction, or, once it holds many locks, take a deposit (§9). Seats are
+created from plain ada UTxOs sent to the resolver's address (`OpenSeat`).
 
 Every parameter of a resolution (bond, liveness, court window, treasury) comes
 from the market's datum, where it was copied from Settings at creation. The
@@ -41,7 +43,8 @@ resolver and the court read no Settings.
 The `resolver` validator has four handlers:
 
 - **mint**: assertion NFTs (`Assert`, `Retire`);
-- **spend**: assertion UTxOs (`Dispute`, `Finalize`, `Rule`, `Withdraw`);
+- **spend**: assertion UTxOs (`Dispute`, `Finalize`, `Rule`, `Withdraw`) and
+  plain UTxOs at its address (`OpenSeat`);
 - **withdraw**: the authorization that market resolutions and court seats
   rely on (§7);
 - **publish**: registration of the resolver's stake credential.
@@ -56,7 +59,7 @@ The `court` validator is instantiated three times, once per ruling (§8).
 |---|---|---|
 | `market_policy` | `PolicyId` | Policy id of the market NFTs. |
 | `proposal_policy` | `PolicyId` | Hash of the DAO proposal validator, also its proposal NFT policy. |
-| `stake_policy` | `PolicyId` | Hash of the DAO stake validator, where court seats live. |
+| `stake_policy` | `PolicyId` | Hash of the DAO stake validator, also its stake position NFT policy; court seats live there. |
 | `court` | `CourtEffects` | `{ yes_wins, no_wins, invalid }`: hashes of the three `court` instances. |
 
 `court`:
@@ -65,6 +68,9 @@ The `court` validator is instantiated three times, once per ruling (§8).
 |---|---|---|
 | `proposal_policy` | `PolicyId` | Hash of the DAO proposal validator, pinned so that no other proposal validator can make a ruling script win. |
 | `_ruling` | `Ruling` (= `Outcome`) | Not read by the code. It makes `YesWins`, `NoWins` and `Invalid` three distinct scripts. |
+
+Constant: `seat_prune_threshold = 16` (`resolver.ak`), the number of locks
+from which a seat accepts a deposit.
 
 `resolver_hash` is the assertion NFT policy, the payment credential of every
 assertion UTxO, the owner of every court seat, and the stake credential of the
@@ -123,7 +129,7 @@ proposal NFT of the poll that `r` won.
 | Constructor | Fields | Meaning |
 |---|---|---|
 | `Pending` (0) | none | Not disputed. |
-| `Disputed` (1) | `disputer: Address`, `disputed_at: Int` (ms), `court: AssetName` | Disputed by `disputer` (a well-formed address), who receives the bonds if the assertion falls. `disputed_at` is the upper bound of the disputing transaction, which is also the poll's start time. `court` is the asset name of the DAO poll's NFT opened by the dispute. |
+| `Disputed` (1) | `disputer: Address`, `disputed_at: Int` (ms), `court: AssetName` | Disputed by `disputer` (a well-formed address). `disputed_at` is the upper bound of the disputing transaction, which is also the poll's start time. `court` is the asset name of the DAO poll's NFT opened by the dispute. |
 
 Only `status` ever changes; the other six fields are fixed at `Assert` (I2).
 
@@ -153,8 +159,14 @@ listed in §7.
 | resolver spend | `AssertionSpend` | `Finalize` (1) | none |
 | resolver spend | `AssertionSpend` | `Rule` (2) | none |
 | resolver spend | `AssertionSpend` | `Withdraw` (3) | none |
+| resolver spend | `AssertionSpend` | `OpenSeat` (4) | none: spend a plain ada UTxO to create a court seat named after it |
 | resolver withdraw, resolver publish | any `Data` | ignored | |
 | court mint, withdraw, spend, publish | any `Data` | ignored | |
+
+The spend handler dispatches on the redeemer: `OpenSeat` goes to
+`validate_open_seat` and does not read the datum; every other redeemer needs a
+datum decoding as `AssertionDatum` and goes to `validate_assertion`, which
+refuses `OpenSeat`.
 
 ### 4.5 State machine
 
@@ -182,8 +194,8 @@ For an assertion input spent in a transaction:
   quantity 1.
 - `held` is the input's lovelace.
 - `tag` is the input's own output reference. Bond payouts are tagged
-  payments (README §5.2) with this tag, except forfeits to the treasury,
-  which use `ForfeitOf { assertion: id }`.
+  payments (README §5.2) with this tag; payments to the treasury use
+  `ForfeitOf { assertion: id }`.
 - `retired` holds when the transaction mints exactly `−1` of
   `(resolver_hash, id)`.
 - `terms` is the market datum of `datum.market`, read from the reference
@@ -204,6 +216,11 @@ For an assertion input spent in a transaction:
   otherwise `None`.
 - `winner(o)` is `proposer` if `o = datum.outcome`, and the `disputer`
   otherwise.
+- `slashed = floor(bond / 2)`.
+- **decided(o, treasury)**, the payout of a dispute decided in favour of the
+  truth `o`: a tagged payment to `winner(o)` with `tag` of at least
+  `held − slashed` lovelace, and a tagged payment to `treasury` with
+  `ForfeitOf { assertion: id }` of at least `slashed` lovelace.
 
 ## 5. Transactions
 
@@ -312,7 +329,7 @@ earlier transaction.
 | **Inputs** | The assertion, `status = Disputed { disputer, court: poll, .. }`; the market UTxO of `datum.market`. |
 | **Reference inputs** | The receipt of `poll` (§4.6, `receipt_ruling`). |
 | **Mint** | `−1` of `(resolver_hash, id)`; only burns under `resolver_hash`. |
-| **Outputs** | A tagged payment to `winner(ruling)` with `tag`, at least `held` lovelace; the market continuation. |
+| **Outputs** | **decided(ruling, treasury)** (§4.6), where `treasury` is read from the datum of the market input being resolved; the market continuation. |
 | **Withdrawals** | `Script(resolver_hash)`, required by the market. |
 | **Signatories** | None required. Anyone may rule. |
 | **Validity range** | Starts from `close_time` and ends by `resolve_deadline` (market). |
@@ -330,19 +347,19 @@ handler (`Retire`).
 | **Inputs** | The assertion, in any status. |
 | **Reference inputs** | The market UTxO of `datum.market`; for a disputed assertion of an unresolved market, optionally the poll's receipt. |
 | **Mint** | `−1` of `(resolver_hash, id)`; only burns under `resolver_hash`. |
-| **Outputs** | Per the table below (lovelace amounts, tagged payments). |
+| **Outputs** | Per the table below. |
 | **Withdrawals** | None required. |
 | **Signatories** | None required. Anyone may withdraw. |
-| **Validity range** | If `terms.outcome = None`: starts after `resolve_deadline`, and in the last two rows of the table also after `claim_deadline`. Otherwise any. |
+| **Validity range** | If `terms.outcome = None`: starts after `resolve_deadline`, and in the split rows of the table also after `claim_deadline`. Otherwise any. |
 | **Constraints** | `retired`, and the table below. |
 
 | `terms.outcome` | Assertion `status` | Condition | Required payments |
 |---|---|---|---|
 | `Some(o)` | `Pending` | `o = datum.outcome` | `proposer`: at least `held`, tag `tag` |
 | `Some(o)` | `Pending` | `o ≠ datum.outcome` | the market's `treasury`: at least `held`, tag `ForfeitOf { assertion: id }` |
-| `Some(o)` | `Disputed { .. }` | | `winner(o)`: at least `held`, tag `tag` |
+| `Some(o)` | `Disputed { .. }` | | **decided(o, terms.treasury)** |
 | `None`, range starts after `resolve_deadline` | `Pending` | | `proposer`: at least `held`, tag `tag` |
-| `None`, range starts after `resolve_deadline` | `Disputed { court: poll, .. }` | `receipt_ruling(poll) = Some(r)` | `winner(r)`: at least `held`, tag `tag` |
+| `None`, range starts after `resolve_deadline` | `Disputed { court: poll, .. }` | `receipt_ruling(poll) = Some(r)` | **decided(r, terms.treasury)** |
 | `None`, range starts after `claim_deadline` | `Disputed { court: poll, .. }` | `receipt_ruling(poll) = None`, `disputer = proposer` | that address: at least `held`, tag `tag` |
 | `None`, range starts after `claim_deadline` | `Disputed { court: poll, .. }` | `receipt_ruling(poll) = None`, `disputer ≠ proposer` | `disputer`: at least `bond`; `proposer`: at least `held − bond`; both tag `tag` |
 | `None`, range does not start after `resolve_deadline` | any | | refused |
@@ -360,21 +377,37 @@ withdrawn by showing its court's receipt.
 
 | | |
 |---|---|
-| **Inputs** | The court seat. |
+| **Inputs** | The court seat, whose datum holds at least `seat_prune_threshold` (16) locks, expired or not. |
 | **Outputs** | The seat's continuation, as the DAO's `Deposit` requires: staked tokens not decreasing, expired locks pruned. |
 | **Withdrawals** | `Script(resolver_hash)`. |
 | **Signatories** | None required. Anyone may deposit, including nothing (which only prunes expired locks). |
 | **Validity range** | As the DAO's `Deposit` requires (a finite lower bound). |
 
-### 5.8 Create a court seat
+A seat with fewer locks refuses every deposit.
 
-The DAO's `CreatePosition` sets a new position's `owner` to the payment
-credential of an input the creating transaction spends. A seat owned by
-`Script(resolver_hash)` is therefore created in a transaction that spends an
-input at the resolver's address, that is, an assertion being disputed,
-finalized, ruled on or withdrawn, under that assertion's own rules. No
-resolver rule concerns the creation itself, and any number of seats may
-exist.
+### 5.8 Open a court seat
+
+A plain ada UTxO at the resolver's address is turned into a court seat named
+after it. The DAO's `CreatePosition` names a new position's NFT
+`token_name_from_ref(owner_utxo)` and sets its `owner` to the payment
+credential of `owner_utxo`, here `Script(resolver_hash)`.
+
+**Scripts executed:** `resolver` spend handler (`OpenSeat`) for the plain
+UTxO; the DAO stake validator, mint (`CreatePosition { owner_utxo, out_idx }`).
+
+| | |
+|---|---|
+| **Inputs** | A UTxO whose payment credential is `Script(resolver_hash)` and whose value is only lovelace; its datum is not read. Any others (the governance tokens to stake). |
+| **Mint** | `+1` of `(stake_policy, token_name_from_ref(<that UTxO's output reference>))`. The DAO's mint rules check the rest. |
+| **Outputs** | The new seat, as the DAO's `CreatePosition` requires: at a `Script(stake_policy)` address, holding its NFT, at least one staked token and lovelace, with `StakePositionDatum { owner: Script(resolver_hash), delegatee: None, locks: [] }`. The plain UTxO's lovelace is not constrained. |
+| **Withdrawals** | None required. |
+| **Signatories** | None required. Anyone may open a seat. |
+| **Validity range** | Any. |
+| **Constraints** | None beyond the above. |
+
+An assertion UTxO is never spent with `OpenSeat`: it holds an NFT, so
+`validate_open_seat` refuses it, and `validate_assertion` refuses `OpenSeat`
+outright.
 
 ### 5.9 Register the stake credentials
 
@@ -391,20 +424,25 @@ any kind).
 
 ## 6. Bond payouts
 
-Every terminal action burns the assertion NFT and pays the assertion UTxO's
-whole lovelace (`held`) as tagged payments:
+Every terminal action burns the assertion NFT and pays out the assertion
+UTxO's whole lovelace (`held`) as tagged payments:
 
-| Action | Who receives `held` |
+| Action | Payments |
 |---|---|
-| `Finalize` | `proposer` |
-| `Rule` | `winner(ruling)` |
-| `Withdraw`, market resolved to `o` | `Pending`: `proposer` if the claim is right, else the market's treasury. `Disputed`: `winner(o)`. |
-| `Withdraw`, unresolved past `resolve_deadline`, `Pending` | `proposer` |
-| `Withdraw`, unresolved past `resolve_deadline`, receipt shown | `winner(ruling)` |
+| `Finalize` | `proposer`: `held` |
+| `Rule` | `winner(ruling)`: `held − slashed`; the market's treasury: `slashed` |
+| `Withdraw`, market resolved to `o`, `Pending` | `proposer`: `held` if the claim is right; otherwise the market's treasury: `held` |
+| `Withdraw`, market resolved to `o`, `Disputed` | `winner(o)`: `held − slashed`; the market's treasury: `slashed` |
+| `Withdraw`, unresolved past `resolve_deadline`, `Pending` | `proposer`: `held` |
+| `Withdraw`, unresolved past `resolve_deadline`, receipt shown | `winner(ruling)`: `held − slashed`; the market's treasury: `slashed` |
 | `Withdraw`, unresolved past `claim_deadline`, no receipt shown | each party its own: `disputer` `bond`, `proposer` the rest (one payment if they are the same address) |
 
 `held` is the proposer's bond plus the asserting transaction's extra ada and,
-once disputed, the disputer's bond and any extra ada added by `Dispute`.
+once disputed, the disputer's bond and any extra ada added by `Dispute`. A
+decided dispute therefore gives the winning side its own bond back plus half
+of the loser's (and any extra ada), and costs the losing side its whole bond.
+A self-dispute, in which proposer and disputer are the same party, loses half
+a bond to the treasury whenever the dispute is decided.
 
 ## 7. Authorization (withdraw-0)
 
@@ -423,7 +461,8 @@ inspects all of them:
 - **seats** is the list of transaction inputs whose payment credential is
   `Script(stake_policy)` and whose inline datum (which must decode as
   `StakePositionDatum`) has `owner = Script(resolver_hash)`, each with its
-  spend redeemer, which must decode as the DAO's `StakeRedeemer`.
+  spend redeemer, which must decode as the DAO's `StakeRedeemer`, and its
+  number of locks.
 - **assertion actions** is the list of transaction inputs whose payment
   credential is `Script(resolver_hash)`, each with its market (from its inline
   `AssertionDatum`) and its spend redeemer (an `AssertionSpend`); every such
@@ -434,7 +473,8 @@ The handler approves when all of the following hold:
 - **relying** or **seats** is not empty;
 - every market in **relying** has an assertion action for the same market
   spent with `Finalize` or `Rule`;
-- every seat is spent with `Deposit`, or with `CreateProposal` when the
+- every seat is spent with `Deposit` while holding at least
+  `seat_prune_threshold` (16) locks, or with `CreateProposal` when the
   assertion actions are exactly one `Dispute { proposal, .. }` and `proposal`
   equals `token_name_from_ref(<the seat's output reference>)`, the name the
   DAO gives the poll that seat creates. Every other seat action
@@ -445,7 +485,9 @@ The handler does not check outcomes: each concluding assertion's own spend
 handler requires its market to be resolved to the assertion's claim
 (`Finalize`) or to the court's ruling (`Rule`). The per-market and per-seat
 rules are what stop one withdrawal from authorizing anything else in the
-transaction.
+transaction. Because every input at the resolver's address must carry an
+`AssertionDatum` for the handler, a plain UTxO spent with `OpenSeat` cannot
+share a transaction with any action that needs the withdraw-0.
 
 ## 8. Court ruling scripts
 
@@ -488,16 +530,22 @@ owner's authorization is the resolver's withdraw-0 (§7):
 | Seat action (DAO `StakeRedeemer`) | Allowed |
 |---|---|
 | `CreateProposal` | Only to open the poll of the single `Dispute` in the transaction: the dispute's `proposal` must be the poll this seat creates. |
-| `Deposit` | Always; anyone may add governance tokens, or prune expired locks. |
+| `Deposit` | Only while the seat holds at least `seat_prune_threshold` (16) locks; then anyone may add governance tokens and prune expired locks. |
 | `CosignProposal`, `VoteProposal` | Never: the seat takes no side in any poll. |
 | `Withdraw`, `ClosePosition` | Never: staked tokens never leave the seat. |
 | `DelegateTo` | Never: the seat's `delegatee` stays `None`, so no one can cosign or vote for it. |
 
-A poll opened by a seat starts in `Draft` with the seat's stake as its
-cosigning stake, as for any DAO proposal. Each poll the seat opens adds a
-lock to the seat's datum until that poll's draft deadline; a `Deposit`
-prunes expired locks. The DAO's `create` threshold and phase lengths come
-from the DAO's settings.
+Anyone creates a seat by sending a plain ada UTxO to the resolver's address
+and spending it with `OpenSeat` into a new DAO stake position named after it
+(§5.8); the seat's stake is whatever its creator deposits then. Any number of
+seats may exist. A poll opened by a seat starts in `Draft` with the seat's
+stake as its cosigning stake, as for any DAO proposal. Each poll the seat
+opens adds a lock to the seat's datum until that poll's draft deadline; locks
+accumulate until there are `seat_prune_threshold` of them, from which point a
+`Deposit` may prune the expired ones. Keeping a seat's UTxO unchanged between
+disputes is the point of the threshold: a seat with few locks can only be
+spent by a dispute. The DAO's `create` threshold and phase lengths come from
+the DAO's settings.
 
 ## 10. Timing
 
@@ -514,13 +562,13 @@ from the DAO's settings.
 
 A dispute is accepted only if its poll can close with a liveness window still
 left to apply the ruling before `resolve_deadline`. The assertion reserved
-`court_window` after its liveness window; a dispute filed at the end of that
-window passes the timing check only if the DAO's
+`court_window` after its liveness window, so a dispute filed at the end of
+that window passes the timing check only if the DAO's
 `draft_length + voting_length + tally_length` plus the market's `liveness`
-fits within `court_window`. Neither the market nor the resolver compares
-`court_window` with the DAO's phase lengths. A receipt that appears after
-`resolve_deadline` no longer resolves the market, which settles as `Invalid`,
-but it still decides the bonds through `Withdraw`.
+fits within `court_window`. Settings documents `court_window` that way; it is
+a governance assumption checked at deployment, not on-chain (§13). A receipt
+that appears after `resolve_deadline` no longer resolves the market, which
+settles as `Invalid`, but it still decides the bonds through `Withdraw`.
 
 ## 11. Invariants
 
@@ -529,37 +577,45 @@ but it still decides the bonds through `Withdraw`.
 | I1 | **Assertion NFT uniqueness and custody.** An assertion NFT is minted once, from a spent seed, into a UTxO at the canonical resolver address holding only ada and the NFT; it never leaves that UTxO, and every terminal action burns it. `Retire` only burns. | `assert_an_outcome_with_the_market_bond`, `assert_fails_at_a_franken_address`, `assert_fails_with_dust_in_the_assertion`, `retire_only_burns`, `retire_cannot_mint`, `finalize_fails_keeping_the_nft`, `withdraw_fails_without_burning_the_nft` |
 | I2 | **Claim integrity.** `bond` equals the market's bond, `asserted_at` the asserting transaction's upper bound, and `liveness_end` that bound plus the market's liveness. `market`, `outcome`, `proposer`, `bond`, `asserted_at` and `liveness_end` never change; `Dispute` changes only `status`. | `audit_m05_assert_fails_with_a_bond_above_the_market_bond`, `assert_fails_below_the_market_bond`, `assert_fails_backdated`, `assert_fails_postdated`, `assert_fails_with_a_short_liveness`, `dispute_fails_rewriting_the_claim` |
 | I3 | **Admission.** An assertion is made only for an unresolved market that names the resolver, by a transaction starting from `close_time`, as `Pending`, with the bond locked in the UTxO, a well-formed proposer, and `liveness_end + court_window <= resolve_deadline`. Settings is not read. | `assert_needs_no_settings`, `assert_fails_without_locking_the_bond`, `audit_m07_assert_fails_without_room_for_a_court`, `assert_with_exactly_enough_room_for_a_court`, `assert_fails_for_a_market_resolved_by_a_key`, `assert_fails_for_a_resolved_market`, `assert_fails_before_close`, `assert_fails_already_disputed`, `audit_m08_assert_fails_with_an_unpayable_proposer` |
-| I4 | **Dispute.** Only a `Pending` assertion of an unresolved market is disputed, by a transaction ending by `liveness_end`, adding at least `bond` lovelace, stamped `disputed_at = upper`, by a well-formed disputer. | `dispute_matches_the_bond_and_opens_the_court`, `audit_m01_dispute_fails_stamped_in_the_future`, `dispute_fails_after_liveness`, `dispute_fails_without_a_matching_bond`, `dispute_fails_after_the_market_is_resolved`, `audit_m08_dispute_fails_with_an_unpayable_disputer`, `a_disputed_assertion_cannot_be_disputed_again` |
+| I4 | **Dispute.** Only a `Pending` assertion of an unresolved market is disputed, by a transaction ending by `liveness_end`, adding at least `bond` lovelace, stamped `disputed_at = upper`, by a well-formed disputer. | `dispute_matches_the_bond_and_opens_the_court`, `audit_m01_dispute_fails_stamped_in_the_future`, `dispute_fails_backdated`, `dispute_fails_after_liveness`, `dispute_fails_without_a_matching_bond`, `dispute_fails_after_the_market_is_resolved`, `audit_m08_dispute_fails_with_an_unpayable_disputer`, `a_disputed_assertion_cannot_be_disputed_again` |
 | I5 | **The court is opened by the dispute.** The dispute's `court` is a poll minted in the disputing transaction, which spends no other assertion; the poll is in `Draft`, has options exactly the three ruling scripts in the order `YesWins`, `NoWins`, `Invalid`, starts at `disputed_at`, and its draft, voting and tally phases plus the market's liveness end by `resolve_deadline`. | `dispute_matches_the_bond_and_opens_the_court`, `audit_m02_dispute_fails_with_an_existing_poll`, `audit_m02_dispute_fails_for_two_assertions_at_once`, `dispute_fails_naming_another_poll_as_its_court`, `dispute_fails_with_options_in_another_order`, `dispute_fails_with_a_poll_already_voting`, `audit_r02_dispute_fails_with_a_poll_starting_later`, `audit_r02_dispute_fails_when_the_court_cannot_rule_in_time`, `a_court_that_just_fits_is_accepted` |
 | I6 | **Court receipts.** A receipt `(r, poll)` is minted only by the winning ruling script `r` of the single poll closing in the transaction, exactly one, named after that poll, into `r`'s canonical address, where it stays forever; the winning script's withdrawal cannot run without minting it. | `the_winning_ruling_leaves_a_receipt_named_after_the_poll`, `a_losing_ruling_cannot_leave_a_receipt`, `the_receipt_must_be_named_after_the_poll`, `the_receipt_must_stay_at_the_court`, `no_receipt_without_a_closing_poll`, `one_receipt_per_transaction`, `no_receipt_when_two_polls_close_together`, `the_effect_refuses_to_run_without_minting_its_receipt` (the court's refusal to spend: no test) |
 | I7 | **Finalize.** Only a `Pending` assertion finalizes, strictly after `liveness_end`, in a transaction that resolves its market to its claim; the proposer receives `held`. | `finalize_after_liveness_returns_the_bond`, `finalize_fails_at_the_end_of_liveness`, `finalize_fails_resolving_the_market_differently`, `finalize_fails_without_resolving_the_market`, `finalize_fails_paying_someone_else`, `finalize_fails_for_a_disputed_assertion` |
-| I8 | **Rule.** Only a disputed assertion is ruled on, on the evidence of its court's receipt at a ruling script's address; the market is resolved to the ruling and `winner(ruling)` receives `held`. Ending the poll in another transaction does not prevent it. | `the_court_upholds_the_claim_and_pays_the_proposer`, `the_court_overturns_the_claim_and_pays_the_disputer`, `an_invalid_ruling_pays_the_disputer`, `audit_m03_a_ruling_applies_after_the_poll_was_closed_elsewhere`, `rule_fails_paying_the_losing_party`, `rule_fails_resolving_against_the_ruling`, `rule_fails_without_a_receipt`, `rule_fails_with_the_receipt_of_another_poll`, `rule_fails_with_a_receipt_away_from_its_court`, `rule_fails_for_a_pending_assertion` |
+| I8 | **Rule.** Only a disputed assertion is ruled on, on the evidence of its court's receipt at a ruling script's address; the market is resolved to the ruling, and the bonds are paid as **decided** (§4.6). Ending the poll in another transaction does not prevent it. | `the_court_upholds_the_claim_and_pays_the_proposer`, `the_court_overturns_the_claim_and_pays_the_disputer`, `an_invalid_ruling_pays_the_disputer`, `audit_m03_a_ruling_applies_after_the_poll_was_closed_elsewhere`, `rule_fails_paying_the_losing_party`, `rule_fails_resolving_against_the_ruling`, `rule_fails_without_a_receipt`, `rule_fails_with_the_receipt_of_another_poll`, `rule_fails_with_a_receipt_away_from_its_court`, `rule_fails_for_a_pending_assertion` |
 | I9 | **Withdraw.** A withdrawal follows the table of §5.6: graded on the recorded outcome when the market is resolved; after an unresolved deadline, the proposer takes back an undisputed claim's bond and a shown receipt decides a dispute; without a receipt, a dispute is split, each side taking its own bond, only after `claim_deadline`. It is refused for an unresolved market before `resolve_deadline`. | `a_right_but_late_claim_gets_its_bond_back`, `a_wrong_claim_forfeits_its_bond_to_the_market_treasury`, `a_wrong_claim_cannot_reclaim_its_bond`, `a_dispute_settled_elsewhere_pays_whoever_was_right`, `an_unfinalized_claim_gets_its_bond_back_after_the_deadline`, `a_ruling_nobody_applied_still_decides_the_bonds`, `audit_r01_the_loser_cannot_split_by_omitting_the_receipt`, `a_court_that_never_ruled_returns_each_bond_after_the_claim_deadline`, `a_self_dispute_returns_the_whole_pot_after_the_claim_deadline`, `withdraw_fails_before_the_deadline_while_unsettled` |
-| I10 | **Bonds are paid out whole, under the assertion's own tag.** Every terminal action pays `held` in full to the parties of §6, as tagged payments whose tag is the assertion's output reference (or `ForfeitOf { assertion: id }` to the market's treasury). Two parties at the same address are paid through one check. | `finalize_fails_paying_someone_else`, `rule_fails_paying_the_losing_party`, `a_wrong_claim_cannot_reclaim_its_bond`, `a_wrong_claim_forfeits_its_bond_to_the_market_treasury`, `a_court_that_never_ruled_returns_each_bond_after_the_claim_deadline`, `a_self_dispute_returns_the_whole_pot_after_the_claim_deadline` (two assertions in one transaction: no test) |
+| I10 | **A decided dispute costs the loser half a bond.** Whenever a dispute is decided (by `Rule`, by the market's recorded outcome, or by a receipt after the deadline), the winning side receives at least `held − floor(bond / 2)` under the assertion's tag and the market's treasury at least `floor(bond / 2)` under `ForfeitOf { assertion: id }`. Every other terminal action pays `held` in full to the parties of §6. Two parties at the same address are paid through one check. | `rule_fails_without_the_treasury_half`, `rule_fails_paying_the_winner_the_whole_pot`, `a_self_dispute_costs_half_a_bond`, `finalize_fails_paying_someone_else`, `rule_fails_paying_the_losing_party`, `a_wrong_claim_cannot_reclaim_its_bond`, `a_wrong_claim_forfeits_its_bond_to_the_market_treasury`, `a_court_that_never_ruled_returns_each_bond_after_the_claim_deadline` (two assertions in one transaction: no test) |
 | I11 | **Market authorization.** The resolver's withdrawal approves a transaction only if something in it relies on the resolver, and every relying market has an assertion of its own concluding with `Finalize` or `Rule` in the same transaction. | `authorizes_a_market_backed_by_a_finalizing_assertion`, `refuses_a_market_without_an_assertion`, `refuses_when_the_assertion_is_only_being_disputed`, `refuses_a_second_market_riding_on_one_assertion`, `refuses_when_nothing_relies_on_it`, `refuses_a_transaction_with_only_key_resolved_markets` |
-| I12 | **Seat authorization.** A court seat is only ever topped up (`Deposit`) or used to open the poll of the single dispute in the same transaction; it never cosigns, votes, withdraws its stake, closes or delegates. | `the_seat_opens_the_court_of_the_dispute_in_its_transaction`, `the_seat_refuses_to_open_a_poll_the_dispute_does_not_bind`, `the_seat_refuses_to_open_a_poll_without_a_dispute`, `the_seat_refuses_two_assertions_in_one_transaction`, `the_seat_never_votes`, `the_seat_never_closes`, `the_seat_never_withdraws_its_stake`, `anyone_may_deposit_into_the_seat` (`CosignProposal`, `DelegateTo`: no test) |
-| I13 | **Stake credentials.** The resolver's and the court instances' stake credentials can be registered, never unregistered or delegated. | `the_stake_credential_can_be_registered`, `the_stake_credential_can_never_be_deregistered` |
-| I14 | **No Settings.** No resolver or court handler reads Settings: bond, liveness, court window and treasury come from the market. | `assert_needs_no_settings`, `a_wrong_claim_forfeits_its_bond_to_the_market_treasury` |
-| I15 | **Composability.** Each handler asserts only about its own input and continuation, its own mint, the market input or reference input of the assertion's market, the poll it creates or the receipt it references, the tagged payments and the validity range; `Dispute` additionally requires that no other assertion is spent alongside. The withdraw handler asserts only about the market, seat and assertion inputs of the transaction. None asserts the number of other inputs or outputs, or unrelated value. | by construction |
+| I12 | **Seat authorization.** A court seat is only ever used to open the poll of the single dispute in the same transaction, or, while it holds at least 16 locks, topped up and pruned (`Deposit`); it never cosigns, votes, withdraws its stake, closes or delegates. | `the_seat_opens_the_court_of_the_dispute_in_its_transaction`, `the_seat_refuses_to_open_a_poll_the_dispute_does_not_bind`, `the_seat_refuses_to_open_a_poll_without_a_dispute`, `the_seat_refuses_two_assertions_in_one_transaction`, `anyone_may_prune_a_seat_with_many_locks`, `nobody_can_churn_a_seat_with_few_locks`, `the_seat_never_cosigns`, `the_seat_never_votes`, `the_seat_never_closes`, `the_seat_never_withdraws_its_stake`, `the_seat_is_never_delegated` |
+| I13 | **Opening a seat.** A UTxO at the resolver's address holding only lovelace can be spent only in a transaction that mints the DAO stake NFT named after it, so it becomes a seat owned by the resolver; an assertion is never spent this way. | `a_plain_utxo_opens_a_seat_named_after_it`, `a_plain_utxo_cannot_be_taken_without_opening_its_seat`, `a_utxo_holding_tokens_cannot_open_a_seat`, `an_assertion_is_never_spent_to_open_a_seat` |
+| I14 | **Stake credentials.** The resolver's and the court instances' stake credentials can be registered, never unregistered or delegated. | `the_stake_credential_can_be_registered`, `the_stake_credential_can_never_be_deregistered` |
+| I15 | **No Settings.** No resolver or court handler reads Settings: bond, liveness, court window and treasury come from the market. | `assert_needs_no_settings`, `a_wrong_claim_forfeits_its_bond_to_the_market_treasury` |
+| I16 | **Composability.** Each handler asserts only about its own input and continuation, its own mint, the market input or reference input of the assertion's market, the poll it creates or the receipt it references, the tagged payments and the validity range; `Dispute` additionally requires that no other assertion is spent alongside, and `OpenSeat` that the seat's NFT is minted. The withdraw handler asserts only about the market, seat and assertion inputs of the transaction. None asserts the number of other inputs or outputs, or unrelated value. | by construction |
 
 ## 12. Threat model
 
 Attacker goals as in [`market.md`](market.md) §7: steal, block others, halt,
-block use, slow down.
+block use, slow down. Labels R-01 to R-05 refer to the findings of the
+protocol's audit; R-06 is in [`book.md`](book.md), R-07 in
+[`market.md`](market.md).
 
 | Attack | Goal | Mitigation | Tests |
 |---|---|---|---|
 | Resolve a market that relies on the resolver without any assertion, or with one that is only being disputed. | steal | The withdraw handler requires a `Finalize` or `Rule` of an assertion of the same market (I11). | `refuses_a_market_without_an_assertion`, `refuses_when_the_assertion_is_only_being_disputed` |
 | "One withdraw-0 satisfies every check": a second market rides along on one assertion's finalization, or a seat action rides along on a resolution. | steal | Every relying market needs its own concluding assertion, and every seat action is checked on its own (I11, I12). | `refuses_a_second_market_riding_on_one_assertion`, `the_seat_refuses_to_open_a_poll_without_a_dispute` |
 | Use the resolver's withdrawal in a transaction where nothing relies on it, to satisfy some other check that names the resolver. | steal | The handler refuses when there is neither a relying market nor a seat (I11). | `refuses_when_nothing_relies_on_it`, `refuses_a_transaction_with_only_key_resolved_markets` |
-| Use the seat's stake to sponsor an unrelated poll, vote, cosign, take its stake out, close it, or delegate it. | steal, block use | The seat may only open the poll of the single dispute in the transaction, or take a deposit (I12). | `the_seat_refuses_to_open_a_poll_the_dispute_does_not_bind`, `the_seat_refuses_to_open_a_poll_without_a_dispute`, `the_seat_refuses_two_assertions_in_one_transaction`, `the_seat_never_votes`, `the_seat_never_withdraws_its_stake`, `the_seat_never_closes` |
-| Price disputers out: a dispute needs DAO stake that ordinary watchers lack. | block others | Any watcher can open the court through a seat (§9). | `the_seat_opens_the_court_of_the_dispute_in_its_transaction`, `anyone_may_deposit_into_the_seat` |
+| R-01. The loser of a ruling nobody applied omits the receipt to split the bonds. | steal | Without a receipt shown, a dispute can only be split after `claim_deadline`; until then the ruling's receipt, which is permanent, decides (I9). | `audit_r01_the_loser_cannot_split_by_omitting_the_receipt`, `a_ruling_nobody_applied_still_decides_the_bonds`, `a_court_that_never_ruled_returns_each_bond_after_the_claim_deadline` |
+| R-02. The party opening the court chooses its poll: one that starts later than the dispute, or whose phases end too late to apply the ruling before `resolve_deadline`, so that the dispute ends in `Invalid` with the bonds returned. | halt | The poll is minted in the disputing transaction, starts at `disputed_at`, and its phases plus the market's liveness must end by `resolve_deadline` (I5). | `audit_r02_dispute_fails_with_a_poll_starting_later`, `audit_r02_dispute_fails_when_the_court_cannot_rule_in_time`, `a_court_that_just_fits_is_accepted` |
+| R-03. A dead poll: the court's draft is rejected, or the poll ends tied or below the `execute` threshold, so no ruling exists. | halt | Documented limit (§13): the dispute is split after `claim_deadline`, each side taking its own bond, and the market settles as `Invalid` unless another assertion finalizes. | `a_court_that_never_ruled_returns_each_bond_after_the_claim_deadline` |
+| R-04. Escalation needs DAO stake: a watcher without a stake position cannot open a court, so cannot dispute. | block others | Court seats open the poll for any disputer (I12); anyone can open a seat from a plain UTxO (I13). | `the_seat_opens_the_court_of_the_dispute_in_its_transaction`, `a_plain_utxo_opens_a_seat_named_after_it` |
+| R-05. The DAO's settings reach live markets: its authority changes the `create` threshold, the phase lengths or the `execute` threshold while disputes are possible, for example making every new poll too long for the timing check so that no dispute can be filed. | halt, steal | Privileged and documented (§13). Settings documents `court_window` to cover the DAO's phases plus `liveness`; nothing on-chain enforces it. | `audit_r02_dispute_fails_when_the_court_cannot_rule_in_time` |
+| Self-dispute: dispute one's own false claim (from the same or a second address) so that nobody else can, and recover both bonds whatever the ruling. | steal, block others | A decided dispute costs the losing side half a bond, paid to the market's treasury (I10). | `a_self_dispute_costs_half_a_bond`, `rule_fails_without_the_treasury_half`, `rule_fails_paying_the_winner_the_whole_pot` |
+| Use the seat's stake to sponsor an unrelated poll, vote, cosign, take its stake out, close it, or delegate it. | steal, block use | The seat may only open the poll of the single dispute in the transaction, or take a deposit (I12). | `the_seat_refuses_to_open_a_poll_the_dispute_does_not_bind`, `the_seat_refuses_to_open_a_poll_without_a_dispute`, `the_seat_refuses_two_assertions_in_one_transaction`, `the_seat_never_votes`, `the_seat_never_cosigns`, `the_seat_never_withdraws_its_stake`, `the_seat_never_closes`, `the_seat_is_never_delegated` |
+| Churn a seat: spend it block after block (for example with empty deposits) so that disputes built on its current UTxO keep failing. | block others, slow down | A seat accepts a deposit only once it holds at least 16 locks (I12). | `nobody_can_churn_a_seat_with_few_locks`, `anyone_may_prune_a_seat_with_many_locks` |
+| Take a plain UTxO sent to the resolver's address, or spend an assertion as if it were one. | steal | A plain UTxO can only be spent into a seat named after it; a UTxO holding tokens, including an assertion, cannot be spent with `OpenSeat` (I13). | `a_plain_utxo_cannot_be_taken_without_opening_its_seat`, `a_utxo_holding_tokens_cannot_open_a_seat`, `an_assertion_is_never_spent_to_open_a_seat` |
 | Finalize while resolving the market to another outcome, without resolving it, or for a disputed assertion. | steal | `Finalize` requires `Pending` and `resolved_to(market) = Some(claim)` (I7). | `finalize_fails_resolving_the_market_differently`, `finalize_fails_without_resolving_the_market`, `finalize_fails_for_a_disputed_assertion` |
 | Whale bond: assert with a bond no honest disputer can match. | block others | The bond equals the market's bond exactly (I2). | `audit_m05_assert_fails_with_a_bond_above_the_market_bond` |
-| Wrong end of the validity window: backdate or postdate an assertion; stamp a dispute far in the future so that its court can never be judged; finalize at the very end of liveness; dispute after liveness; assert before close. | steal, block others | `asserted_at` and `disputed_at` equal the transaction's upper bound; `Dispute` ends by `liveness_end`; `Finalize` starts after it; `Assert` starts from `close_time` (I2–I4, I7). | `assert_fails_backdated`, `assert_fails_postdated`, `audit_m01_dispute_fails_stamped_in_the_future`, `finalize_fails_at_the_end_of_liveness`, `dispute_fails_after_liveness`, `assert_fails_before_close` |
+| Wrong end of the validity window: backdate or postdate an assertion or a dispute; stamp a dispute far in the future; finalize at the very end of liveness; dispute after liveness; assert before close. | steal, block others | `asserted_at` and `disputed_at` equal the transaction's upper bound; `Dispute` ends by `liveness_end`; `Finalize` starts after it; `Assert` starts from `close_time` (I2–I4, I7). | `assert_fails_backdated`, `assert_fails_postdated`, `dispute_fails_backdated`, `audit_m01_dispute_fails_stamped_in_the_future`, `finalize_fails_at_the_end_of_liveness`, `dispute_fails_after_liveness`, `assert_fails_before_close` |
 | An assertion that leaves no room for a court, so that any dispute ends in `Invalid`. | halt | `liveness_end + court_window <= resolve_deadline` (I3). | `audit_m07_assert_fails_without_room_for_a_court`, `assert_with_exactly_enough_room_for_a_court` |
-| A court that cannot finish in time: open the poll later than the dispute, or with phases too long for the ruling to be applied before `resolve_deadline`, so that the dispute ends in `Invalid` with the bonds returned (R-02). | halt | The poll starts at `disputed_at`, and its phases plus the market's liveness must end by `resolve_deadline` (I5). | `audit_r02_dispute_fails_with_a_poll_starting_later`, `audit_r02_dispute_fails_when_the_court_cannot_rule_in_time`, `a_court_that_just_fits_is_accepted` |
-| The loser of a ruling nobody applied omits the receipt to split the bonds (R-01). | steal | Without a receipt shown, a dispute can only be split after `claim_deadline`; until then the ruling's receipt, which is permanent, decides (I9). | `audit_r01_the_loser_cannot_split_by_omitting_the_receipt`, `a_ruling_nobody_applied_still_decides_the_bonds`, `a_court_that_never_ruled_returns_each_bond_after_the_claim_deadline` |
 | Unpayable addresses: name a proposer or disputer that no output can be built to, locking the other side's winnings. | steal, block use | Both must be well-formed addresses (I3, I4). | `audit_m08_assert_fails_with_an_unpayable_proposer`, `audit_m08_dispute_fails_with_an_unpayable_disputer` |
 | Resolution/refund race: withdraw bonds as "never settled" while the market can still be resolved. | steal | An unresolved market's assertions are withdrawn only by a transaction starting after `resolve_deadline`; resolution ends by it (I9, [`market.md`](market.md) I11). | `withdraw_fails_before_the_deadline_while_unsettled`, `resolve_fails_after_the_deadline` |
 | Late dispute: after the market is resolved, dispute a wrong pending claim to take its bond instead of the treasury. | steal | `Dispute` requires the market unresolved (I4). | `dispute_fails_after_the_market_is_resolved` |
@@ -575,9 +631,9 @@ block use, slow down.
 | Mint an assertion NFT without an assertion, or keep the NFT when concluding. | steal | I1. | `retire_cannot_mint`, `finalize_fails_keeping_the_nft`, `withdraw_fails_without_burning_the_nft` |
 | Franken address or token dust on an assertion UTxO. | steal, block use | Canonical address and exact value at `Assert`; the continuation keeps address and non-ada value, without a reference script (I1). | `assert_fails_at_a_franken_address`, `assert_fails_with_dust_in_the_assertion` |
 | Assert on a market that does not use the resolver, or that is already resolved. | steal | I3. | `assert_fails_for_a_market_resolved_by_a_key`, `assert_fails_for_a_resolved_market` |
-| Settings tampering by the operator: change the bond, liveness, court window or treasury of live markets, or pause or close Settings to block assertions and resolutions. | steal, halt | Nothing in the resolver or the court reads Settings; the values come from the market, fixed at its creation (I14). | `assert_needs_no_settings`, `a_wrong_claim_forfeits_its_bond_to_the_market_treasury` |
+| Settings tampering by the operator: change the bond, liveness, court window or treasury of live markets, or pause or close Settings to block assertions and resolutions. | steal, halt | Nothing in the resolver or the court reads Settings; the values come from the market, fixed at its creation (I15). | `assert_needs_no_settings`, `a_wrong_claim_forfeits_its_bond_to_the_market_treasury` |
 | Nobody finalizes and no court rules. | halt | After `resolve_deadline` (or `claim_deadline` for a dispute without a receipt) every assertion can be withdrawn (I9), and the market settles as `Invalid` ([`shares.md`](shares.md) I6). | `an_unfinalized_claim_gets_its_bond_back_after_the_deadline`, `a_court_that_never_ruled_returns_each_bond_after_the_claim_deadline`, `timeout_refunds_after_the_deadline` |
-| Unregister the resolver's or a court's stake credential so that its withdraw-0 becomes impossible. | block use | The publish handlers accept only registration (I13). | `the_stake_credential_can_never_be_deregistered` |
+| Unregister the resolver's or a court's stake credential so that its withdraw-0 becomes impossible. | block use | The publish handlers accept only registration (I14). | `the_stake_credential_can_never_be_deregistered` |
 | Contention on one assertion UTxO. | slow down | Each assertion is its own UTxO, and any number can exist per market. | by construction |
 
 ## 13. Assumptions and known limits
@@ -586,24 +642,35 @@ block use, slow down.
   registered before the first `Finalize`, `Rule`, or seat action, and each
   court instance before a poll naming it as winner can be ended. Their
   deposits stay locked: unregistration is refused.
-- **The DAO is the court.** Its settings decide the `create` threshold, the
-  phase lengths and the `execute` threshold, and its stakeholders must accept
-  the draft and vote. A poll that is rejected, tied, or below the `execute`
-  threshold leaves no receipt; the dispute is then split after
-  `claim_deadline`. Phase lengths too long for the market's window refuse
-  every dispute (§10).
-- **`court_window` must cover the court and a liveness window.** A dispute
-  late in the liveness window is accepted only if the DAO's
-  `draft_length + voting_length + tally_length` plus the market's `liveness`
-  fit within `court_window` (§10). Neither is compared with the other
-  on-chain.
-- **Court seats.** A seat exists only once someone has created it, in a
-  transaction that spends an input at the resolver's address (§5.8). It is
-  useful only while its stake meets the DAO's `create` threshold. Its staked
-  tokens can never be withdrawn. A seat is a single UTxO, so disputes and
-  deposits that use the same seat follow one another, one per transaction,
-  and a transaction built on a seat UTxO that has since been spent must be
-  rebuilt. Disputers with their own DAO stake do not need a seat.
+- **`court_window` covers the court and a liveness window (governance
+  assumption).** A dispute late in the liveness window is accepted only if
+  the DAO's `draft_length + voting_length + tally_length` plus the market's
+  `liveness` fit within `court_window` (§10). Settings documents
+  `court_window` that way, and a deployment checks it against the DAO's
+  settings; no validator compares them. If `court_window` is shorter, the
+  last part of each liveness window cannot be disputed.
+- **The DAO is the court, and its settings are privileged (R-05).** The DAO's
+  settings authority decides the `create` threshold, the phase lengths and the
+  `execute` threshold, and they apply to every poll opened after a change,
+  including the courts of live markets. Lengthening the phases beyond what the
+  timing check allows refuses every new dispute; raising the `create`
+  threshold above a seat's stake makes that seat unusable. The DAO's
+  stakeholders must also accept the draft and vote.
+- **Dead polls (R-03).** A poll that is rejected, tied, or below the
+  `execute` threshold leaves no receipt; the dispute is split after
+  `claim_deadline`, each side taking its own bond, and no ruling reaches the
+  market.
+- **Court seats.** A seat's stake is what its creator deposited until it
+  holds 16 locks; only then can anyone top it up. Its staked tokens can never
+  be withdrawn. A seat is a single UTxO, so disputes that use the same seat
+  follow one another, one per transaction, and a dispute built on a seat UTxO
+  that has since been spent must be rebuilt. Once a seat holds 16 or more
+  locks, deposits are possible and can spend it between disputes. Disputers
+  with their own DAO stake do not need a seat, and anyone can open another
+  seat.
+- **Plain UTxOs at the resolver's address.** Whoever spends one with
+  `OpenSeat` decides where its lovelace goes; the only condition is that a
+  seat named after it is created in the same transaction.
 - **Late rulings.** A receipt minted after `resolve_deadline` decides the
   bonds but not the market, which settles as `Invalid`.
 - **The receipt must be shown in time.** After `claim_deadline`, a disputed

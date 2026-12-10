@@ -979,6 +979,20 @@ test a_dispute_settled_elsewhere_pays_whoever_was_right() {
   )
 }
 
+test a_dispute_settled_elsewhere_still_owes_the_treasury_half() fail {
+  spend(
+    disputed_yes(),
+    Withdraw,
+    withdraw_tx(
+      disputed_yes(),
+      2 * bond + deposit,
+      [market_ref_input(Some(NoWins))],
+      [pay_tagged(disputer(), from_lovelace(2 * bond + deposit), tag())],
+      1_300_000,
+    ),
+  )
+}
+
 test an_unfinalized_claim_gets_its_bond_back_after_the_deadline() {
   spend(
     pending_yes(),

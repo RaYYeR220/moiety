@@ -36,7 +36,9 @@ It keeps settlement and pricing apart, following the conditional-token design:
   its court: a poll of a contracts-library DAO whose three options are three
   court ruling scripts. The protocol owns DAO stake positions, court seats,
   that can open such a poll for any disputer. The winning ruling script leaves
-  a permanent receipt, which resolves the market.
+  a permanent receipt, which resolves the market; the side it agrees with
+  takes back its bond plus half of the other side's, and the market's
+  treasury takes the remaining half.
 
 A market still unresolved after its `resolve_deadline` is treated as
 `Invalid` by the shares policy. After its `claim_deadline`, whatever remains
@@ -58,7 +60,7 @@ disputable assertion decided by a DAO poll.
 | `market` | mint, spend | `settings_policy`, `settings_token_name` | Market NFTs and market UTxOs | [`market.md`](market.md) |
 | `shares` | mint, spend | `market_policy`, `settings_policy`, `settings_token_name` | YES/NO shares and collateral vaults | [`shares.md`](shares.md) |
 | `book` | spend | `market_policy`, `shares_policy` | Resting orders | [`book.md`](book.md) |
-| `resolver` | mint, spend, withdraw, publish | `market_policy`, `proposal_policy`, `stake_policy`, `court: CourtEffects` | Assertion NFTs, assertion UTxOs, and the withdraw-0 that authorizes resolutions and court seat actions | [`resolver.md`](resolver.md) |
+| `resolver` | mint, spend, withdraw, publish | `market_policy`, `proposal_policy`, `stake_policy`, `court: CourtEffects` | Assertion NFTs, assertion UTxOs, plain UTxOs at its address (spent only to open court seats), and the withdraw-0 that authorizes resolutions and court seat actions | [`resolver.md`](resolver.md) |
 | `court` | mint, withdraw, spend, publish | `proposal_policy`, `_ruling: Ruling` | One DAO effect script per ruling (three instances) and its permanent receipts | [`resolver.md`](resolver.md) §8 |
 
 Every validator also has an `else` handler that fails, so any purpose not
@@ -187,8 +189,10 @@ library's `docs/dao/spec.md`). Moiety uses four of its pieces:
 - **Stake positions.** Creating a poll takes a stake position with enough
   stake. A disputer can use their own, or a **court seat**: a stake position
   owned by `Script(resolver_hash)`, which the resolver's withdraw-0 allows
-  only to open the poll of the one dispute in the same transaction, or to
-  take a deposit.
+  only to open the poll of the one dispute in the same transaction, or, once
+  it holds 16 locks, to take a deposit. Anyone creates a seat by spending a
+  plain ada UTxO at the resolver's address into a new stake position named
+  after it.
 - **Proposal closure.** The DAO's `EndProposal { winner: Some(effect) }`
   requires the winning effect's withdrawal; the DAO checks the declared winner
   against the tally.
@@ -282,7 +286,7 @@ never counts towards two obligations.
 |---|---|---|
 | `CreationFee { market }` | `TreasuryTag`, constructor 0 | creation fee of `market`, paid to the Settings treasury |
 | `SweepOf { market }` | `TreasuryTag`, constructor 1 | sweep of `market`'s vaults, paid to the market's treasury |
-| `ForfeitOf { assertion }` | `TreasuryTag`, constructor 2 | forfeited bond of the assertion whose NFT name is `assertion`, paid to its market's treasury |
+| `ForfeitOf { assertion }` | `TreasuryTag`, constructor 2 | the forfeited bond of a wrong undisputed claim, or the half bond a decided dispute costs its loser, for the assertion whose NFT name is `assertion`, paid to its market's treasury |
 | an `OutputReference` | the reference of a spent assertion UTxO | bond payouts of that assertion |
 
 ### 5.3 Addresses
@@ -339,7 +343,7 @@ These follow from the per-validator invariants cited.
   sweeping vaults, resolving markets, filling and cancelling orders, and every
   resolver and court action read no Settings and ignore `paused`
   ([`market.md`](market.md) I12, [`shares.md`](shares.md) I4, I5, I11,
-  [`resolver.md`](resolver.md) I14).
+  [`resolver.md`](resolver.md) I15).
 - **Terms are fixed when exposure starts.** A market's fee, treasury, bond,
   liveness and court window are fixed when it is created; an assertion's bond
   and liveness end are fixed when it is made. Later Settings changes reach
@@ -349,7 +353,11 @@ These follow from the per-validator invariants cited.
   market's collateral ([`book.md`](book.md) I6, I7).
 - **Anyone can dispute.** A dispute needs a DAO stake position to open its
   court; court seats lend theirs to any disputer, and can do nothing else
-  ([`resolver.md`](resolver.md) I5, I12).
+  ([`resolver.md`](resolver.md) I5, I12, I13).
+- **Losing a dispute costs half a bond.** Whenever a dispute is decided, the
+  losing side's bond goes half to the winner and half to the market's
+  treasury, so disputing one's own claim is never free
+  ([`resolver.md`](resolver.md) I10).
 
 ## 7. Documents
 

@@ -199,7 +199,8 @@ its own continuation.
 ## 7. Threat model
 
 Attacker goals as in [`market.md`](market.md) §7: steal, block others, halt,
-block use, slow down.
+block use, slow down. R-labels refer to the protocol's audit
+([`resolver.md`](resolver.md) §12).
 
 | Attack | Goal | Mitigation | Tests |
 |---|---|---|---|
@@ -211,7 +212,8 @@ block use, slow down.
 | Fill without recreating the order. | steal | Exactly one continuation is required (I4). | `fill_fails_without_a_continuation` |
 | Franken address: move the order to an address carrying the attacker's stake credential. | steal | The continuation keeps the spent order's full address (I4). | `fill_fails_moving_the_order_to_a_franken_address` |
 | Stale fills: fill after the maker's deadline, or against an earlier state of the order. | steal | `expires` is read from the upper bound (I5). An earlier state is a spent output, which the ledger refuses to spend again; each continuation names its predecessor in `previous`. | `fill_fails_after_expiry` |
-| Stale fills after settlement: sell losing shares into a resting bid, or buy winning shares from a resting ask at its old price, once the outcome is known or the market has timed out. | steal | A fill needs the market unresolved and a range ending by its `resolve_deadline` (I6). | `fill_fails_after_the_market_is_resolved`, `fill_fails_past_the_resolve_deadline`, `fill_fails_without_the_market_reference` |
+| Stale fills after settlement: sell losing shares into a resting bid, or buy winning shares from a resting ask at its old price, once the outcome is recorded or the market has timed out. | steal | A fill needs the market unresolved and a range ending by its `resolve_deadline` (I6). | `fill_fails_after_the_market_is_resolved`, `fill_fails_past_the_resolve_deadline`, `fill_fails_without_the_market_reference` |
+| R-06. Fills between a decided and a recorded outcome: once the event has happened, or the court has ruled, but before the market records it, a resting order can still be filled at its old price by whoever knows the result. | steal | Documented limit (§8): the book reads only the recorded outcome. Makers bound their exposure with `expires`, for example no later than the market's `close_time`. | `fill_after_close_before_resolution_still_trades`, `fill_fails_after_expiry` |
 | Fill an order quoted in an asset other than its market's collateral, for example one worth far less per base unit. | steal | The order's `collateral` must equal the market's (I7). | `fill_fails_for_an_order_quoting_another_collateral` |
 | Fill an order whose price is zero or negative for free. | steal | `price > 0` (I8). | `a_zero_price_order_is_never_fillable` |
 | Token dust or a reference script added to an order by a taker, making its later spends larger. | block use | `rest` must be unchanged, so no token can be added; no reference script on the continuation (I3, I4). | `fill_fails_taking_an_unrelated_token` (same equality) |
@@ -227,9 +229,13 @@ block use, slow down.
 - **Pricing is the maker's business.** The book checks that an order is
   quoted in the market's collateral, not that its `price` is sensible for the
   market's `unit`; a maker can misprice their own order.
-- **Trading stops at settlement, not at close.** Orders stay fillable after
-  `close_time`, until the market is resolved or its `resolve_deadline` is
-  reached; makers who want to stop earlier set `expires` accordingly.
+- **Trading stops at settlement, not at close (R-06).** Orders stay fillable
+  after `close_time`, until the market records its outcome or reaches its
+  `resolve_deadline`. Between the moment the outcome is known (the event has
+  happened, or the court has ruled) and the moment it is recorded, a resting
+  order can be filled at its old price by whoever knows the result. Makers
+  who want to stop earlier set `expires` accordingly, for example to the
+  market's `close_time`.
 - **No on-chain order discovery.** Orders carry no beacon tokens and are not
   indexed on-chain. They are found by querying UTxOs whose payment credential
   is `Script(book_hash)` and decoding their datums; makers' stake credentials
