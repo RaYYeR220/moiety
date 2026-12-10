@@ -109,15 +109,21 @@ trap 'teardown 130' INT
 trap 'teardown 143' TERM
 
 echo "Starting ephemeral Yaci devnet (logs: $LOG) ..."
+# One-hour epochs: with the default 10-minute epochs the bundled Yaci Store
+# (DevKit 0.12.0) stops indexing at the first epoch boundary after start-up,
+# which a full off-chain suite can reach.
+YACI_ARGS="--enable-yaci-store --epoch-length 3600"
 # Start the devnet in its own process group (its PGID is its PID), so
 # stop_devnet can stop all of it at once. `setsid` does this on Linux; job
 # control does it elsewhere (macOS), but dash turns job control off when
 # there is no terminal, as in CI.
 if command -v setsid >/dev/null 2>&1; then
-  nohup setsid yaci-devkit up --enable-yaci-store >"$LOG" 2>&1 &
+  # shellcheck disable=SC2086 # word splitting of the flags is intended
+  nohup setsid yaci-devkit up $YACI_ARGS >"$LOG" 2>&1 &
 else
   set -m 2>/dev/null
-  nohup yaci-devkit up --enable-yaci-store >"$LOG" 2>&1 &
+  # shellcheck disable=SC2086
+  nohup yaci-devkit up $YACI_ARGS >"$LOG" 2>&1 &
   set +m
 fi
 DEVNET_PID=$!

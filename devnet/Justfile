@@ -11,10 +11,14 @@
 #               test against it, then tears it down — all in one command, no
 #               `just dev` needed first. If yaci-devkit isn't installed it skips
 #               and passes, so CI without it stays green.
-#   just dev    start a PERSISTENT devnet (for iterating with off-chain
-#               create/redeem) and write its connection details into ../.env
+#   just dev    start a PERSISTENT devnet (for iterating with the off-chain
+#               Moiety CLI) and write its connection details into ../.env
 #               (INDEXER_URL / INDEXER_PORT / YACI_ADMIN_URL). Off-chain
 #               components read those and connect automatically.
+#
+# Both run one-hour epochs (--epoch-length 3600): with the default 10-minute
+# epochs the bundled Yaci Store stops indexing at the first epoch boundary
+# after start-up.
 
 build:
     @echo "Nothing to build — Yaci DevKit is a runtime devnet."
@@ -37,7 +41,7 @@ test:
 dev:
     node scripts/set-env.mjs
     @echo "Starting Yaci DevKit devnet (Ctrl-C to stop) ..."
-    yaci-devkit up --enable-yaci-store
+    yaci-devkit up --enable-yaci-store --epoch-length 3600
 
 # A devnet leaves nothing to build. `clean` stops a devnet if one is still
 # running and clears the connection details it published to ../.env. The npm

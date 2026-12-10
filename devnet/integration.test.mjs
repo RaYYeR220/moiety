@@ -124,7 +124,44 @@ async function main() {
     if (validators.length === 0) {
       fail("../blueprint/plutus.json has no validators.");
     }
-    pass(`Blueprint loaded: ${validators.length} validator(s) ready to deploy against the devnet.`);
+    // The Moiety validators and the handlers the off-chain code drives (or
+    // will drive): "<validator>.<purpose>", whatever module holds them.
+    const handlers = new Map();
+    for (const v of validators) {
+      const [name, purpose] = v.title.split(".").slice(-2);
+      if (!handlers.has(name)) handlers.set(name, { purposes: new Set(), hash: v.hash, code: v.compiledCode });
+      const entry = handlers.get(name);
+      entry.purposes.add(purpose);
+      if (entry.hash !== v.hash || entry.code !== v.compiledCode) {
+        fail(`Blueprint handlers of ${name} disagree on the compiled script.`);
+      }
+    }
+    // Handler sets are pinned for the validators the off-chain package drives;
+    // the resolver and court only need to be there.
+    const expected = {
+      market: ["mint", "spend", "else"],
+      shares: ["mint", "spend", "else"],
+      book: ["spend", "else"],
+      resolver: null,
+      court: null,
+    };
+    for (const [name, purposes] of Object.entries(expected)) {
+      const entry = handlers.get(name);
+      if (!entry) fail(`Blueprint has no "${name}" validator.`);
+      const have = [...entry.purposes].sort().join(",");
+      if (purposes !== null && have !== [...purposes].sort().join(",")) {
+        fail(`Validator "${name}" has handlers [${have}], expected [${purposes.join(",")}].`);
+      }
+      if (!/^[0-9a-f]{56}$/.test(entry.hash ?? "") || !entry.code) {
+        fail(`Validator "${name}" has no compiled code or hash.`);
+      }
+    }
+    const extra = [...handlers.keys()].filter((name) => !(name in expected));
+    if (extra.length > 0) fail(`Blueprint has unexpected validators: ${extra.join(", ")}.`);
+    pass(
+      `Blueprint loaded: ${handlers.size} Moiety validators (${[...handlers.keys()].join(", ")}), ` +
+        `${validators.length} handlers, ready to deploy against the devnet.`,
+    );
   } else {
     skip("No ../blueprint/plutus.json yet — build the on-chain component to deploy against the devnet.");
   }

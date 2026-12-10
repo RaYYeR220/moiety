@@ -1,0 +1,4 @@
+# Left behind by `just test` / `just dev` (Yaci DevKit runs from this directory).
+.yaci-devnet.log
+logs/
+yaci-cli.history
