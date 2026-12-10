@@ -1,0 +1,825 @@
+// Moiety — conditional-token prediction markets (Tx3 off-chain).
+//
+// Reference Tx3 description of every Moiety transaction, mirroring the Aiken
+// validators in `on-chain/validators/` and the MeshJS builders in
+// `off-chain/src/`. Each template states the transaction at the level a
+// protocol user thinks in (create a market, mint sets, fill an order, match
+// two bids, resolve, redeem) and leaves arithmetic to the caller: amounts,
+// slots and asset names arrive as parameters.
+//
+// Data layout (must match `blueprint/plutus.json`):
+//   Credential     = VerificationKey 0 [hash] | Script 1 [hash]
+//   Option<a>      = Some 0 [a] | None 1 []
+//   AssetClass     = 0 [policy, name]
+//   Side           = Yes 0 | No 1
+//   Outcome        = YesWins 0 | NoWins 1 | Invalid 2
+//   MarketDatum    = 0 [question, collateral, unit, close_time,
+//                       resolve_deadline, claim_deadline, resolver, fee_bps,
+//                       outcome: Option<Outcome>]
+//   VaultDatum     = 0 [market]
+//   OrderDatum     = 0 [owner, market, side, kind, collateral, price, expires,
+//                       previous: Option<OutputReference>]
+//   AssertionDatum = 0 [market, outcome, proposer, bond, asserted_at,
+//                       liveness_end, status]
+//
+// Script hashes double as policy ids (every Moiety validator is a
+// multi-validator), and each script travels inline as a Plutus V3 witness.
+
+env {
+    market_policy: Bytes,
+    market_script: Bytes,
+    shares_policy: Bytes,
+    shares_script: Bytes,
+    book_script: Bytes,
+    resolver_policy: Bytes,
+    resolver_script: Bytes,
+    /// The contracts-library Settings UTxO, read as a reference input.
+    settings_ref: UtxoRef,
+}
+
+/// Opens markets and pays the creation fee.
+party Creator;
+
+/// Mints, trades and redeems shares.
+party Trader;
+
+/// Places resting orders on the book.
+party Maker;
+
+/// Fills or matches resting orders.
+party Taker;
+
+/// The key named as a market's resolver (key-resolved markets).
+party Resolver;
+
+/// Proposes outcomes for markets that use the optimistic resolver.
+party Proposer;
+
+/// Challenges a pending assertion.
+party Disputer;
+
+/// Receives creation fees and sweeps.
+party Treasury;
+
+/// The market script address (canonical, no stake credential).
+party Markets;
+
+/// The shares script address, where collateral vaults sit.
+party Vaults;
+
+/// The book script address, where resolving orders rest.
+party Book;
+
+/// The resolver script address, where assertions sit.
+party Assertions;
+
+// ## Data types
+
+type Credential {
+    VerificationKey {
+        hash: Bytes,
+    },
+    Script {
+        hash: Bytes,
+    },
+}
+
+type StakeCredential {
+    Inline {
+        credential: Credential,
+    },
+}
+
+type OptionalStake {
+    Some {
+        value: StakeCredential,
+    },
+    None,
+}
+
+type PlutusAddress {
+    payment: Credential,
+    stake: OptionalStake,
+}
+
+type AssetClass {
+    policy: Bytes,
+    name: Bytes,
+}
+
+type OutputReference {
+    transaction_id: Bytes,
+    output_index: Int,
+}
+
+type OptionalReference {
+    Some {
+        value: OutputReference,
+    },
+    None,
+}
+
+type Side {
+    Yes,
+    No,
+}
+
+type Outcome {
+    YesWins,
+    NoWins,
+    Invalid,
+}
+
+type OptionalOutcome {
+    Some {
+        value: Outcome,
+    },
+    None,
+}
+
+type MarketDatum {
+    question: Bytes,
+    collateral: AssetClass,
+    unit: Int,
+    close_time: Int,
+    resolve_deadline: Int,
+    claim_deadline: Int,
+    resolver: Credential,
+    fee_bps: Int,
+    outcome: OptionalOutcome,
+}
+
+type MarketMint {
+    CreateMarket {
+        seed: OutputReference,
+        output_index: Int,
+    },
+}
+
+type MarketSpend {
+    Resolve {
+        outcome: Outcome,
+        output_index: Int,
+    },
+}
+
+type VaultDatum {
+    market: Bytes,
+}
+
+type SharesMint {
+    Settle {
+        markets: List<Bytes>,
+    },
+}
+
+type VaultSpend {
+    Release,
+    Sweep,
+}
+
+type OrderKind {
+    Bid,
+    Ask,
+}
+
+type OrderDatum {
+    owner: Credential,
+    market: Bytes,
+    side: Side,
+    kind: OrderKind,
+    collateral: AssetClass,
+    price: Int,
+    expires: Int,
+    previous: OptionalReference,
+}
+
+type OrderSpend {
+    Fill,
+    Cancel,
+}
+
+type TreasuryTag {
+    CreationFee {
+        market: Bytes,
+    },
+    SweepOf {
+        market: Bytes,
+    },
+    ForfeitOf {
+        assertion: Bytes,
+    },
+}
+
+type OptionalCourt {
+    Some {
+        value: Bytes,
+    },
+    None,
+}
+
+type AssertionStatus {
+    Pending,
+    Disputed {
+        disputer: PlutusAddress,
+        disputed_at: Int,
+        court: OptionalCourt,
+    },
+}
+
+type AssertionDatum {
+    market: Bytes,
+    outcome: Outcome,
+    proposer: PlutusAddress,
+    bond: Int,
+    asserted_at: Int,
+    liveness_end: Int,
+    status: AssertionStatus,
+}
+
+type ResolverMint {
+    Assert {
+        seed: OutputReference,
+        output_index: Int,
+    },
+    Retire,
+}
+
+type AssertionSpend {
+    Dispute {
+        output_index: Int,
+    },
+    BindCourt {
+        proposal: Bytes,
+        output_index: Int,
+    },
+    Finalize,
+    Rule,
+    Withdraw,
+}
+
+// ## Markets
+
+/// Open a market: spend the seed, mint the market NFT (named after the
+/// seed), lock it with the terms at the market address, and pay the creation
+/// fee to the treasury tagged with the market id. Must land before the close.
+tx create_market(
+    seed: UtxoRef,
+    seed_tx: Bytes,
+    seed_index: Int,
+    market_id: Bytes,
+    terms: MarketDatum,
+    creation_fee: Int,
+    until_slot: Int,
+) {
+    reference settings {
+        ref: settings_ref,
+    }
+
+    input funding {
+        from: Creator,
+        ref: seed,
+        min_amount: Ada(creation_fee) + Ada(2000000) + fees,
+    }
+
+    mint {
+        amount: AnyAsset(market_policy, market_id, 1),
+        redeemer: MarketMint::CreateMarket {
+            seed: OutputReference {
+                transaction_id: seed_tx,
+                output_index: seed_index,
+            },
+            output_index: 0,
+        },
+    }
+
+    output market_out {
+        to: Markets,
+        amount: AnyAsset(market_policy, market_id, 1) + Ada(2000000),
+        datum: terms,
+    }
+
+    output fee_out {
+        to: Treasury,
+        amount: Ada(creation_fee),
+        datum: TreasuryTag::CreationFee {
+            market: market_id,
+        },
+    }
+
+    output {
+        to: Creator,
+        amount: funding - Ada(creation_fee) - Ada(2000000) - fees,
+    }
+
+    validity {
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Creator,
+        min_amount: fees,
+    }
+
+    signers {
+        Creator,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: market_script,
+    }
+}
+
+/// Record the outcome of a key-resolved market. Lands inside
+/// [close, resolve deadline].
+tx resolve_by_key(
+    market_ref: UtxoRef,
+    market_id: Bytes,
+    resolved: MarketDatum,
+    outcome: Outcome,
+    since_slot: Int,
+    until_slot: Int,
+) {
+    input market_in {
+        from: Markets,
+        ref: market_ref,
+        redeemer: MarketSpend::Resolve {
+            outcome: outcome,
+            output_index: 0,
+        },
+    }
+
+    input gas {
+        from: Resolver,
+        min_amount: fees,
+    }
+
+    output market_out {
+        to: Markets,
+        amount: market_in,
+        datum: resolved,
+    }
+
+    output {
+        to: Resolver,
+        amount: gas - fees,
+    }
+
+    validity {
+        since_slot: since_slot,
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Resolver,
+        min_amount: fees,
+    }
+
+    signers {
+        Resolver,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: market_script,
+    }
+}
+
+// ## Shares
+
+/// Lock `sets` units of ada and mint `sets` complete sets (YES + NO) of one
+/// market. Lands before the market's close.
+tx mint_sets(
+    market_ref: UtxoRef,
+    market_id: Bytes,
+    yes_name: Bytes,
+    no_name: Bytes,
+    sets: Int,
+    collateral_lovelace: Int,
+    until_slot: Int,
+) {
+    reference market {
+        ref: market_ref,
+    }
+
+    reference settings {
+        ref: settings_ref,
+    }
+
+    input funding {
+        from: Trader,
+        min_amount: Ada(collateral_lovelace) + fees,
+    }
+
+    mint {
+        amount: AnyAsset(shares_policy, yes_name, sets) + AnyAsset(shares_policy, no_name, sets),
+        redeemer: SharesMint::Settle {
+            markets: [market_id],
+        },
+    }
+
+    output vault_out {
+        to: Vaults,
+        amount: Ada(collateral_lovelace),
+        datum: VaultDatum {
+            market: market_id,
+        },
+    }
+
+    output {
+        to: Trader,
+        amount: funding - Ada(collateral_lovelace) - fees + AnyAsset(shares_policy, yes_name, sets) + AnyAsset(shares_policy, no_name, sets),
+    }
+
+    validity {
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Trader,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: shares_script,
+    }
+}
+
+/// Burn winning shares of a resolved market and take their payout from one
+/// vault; the fee stays in the vault's remainder.
+tx redeem(
+    market_ref: UtxoRef,
+    market_id: Bytes,
+    vault_ref: UtxoRef,
+    share_name: Bytes,
+    shares: Int,
+    payout_lovelace: Int,
+    remainder_lovelace: Int,
+    since_slot: Int,
+) {
+    reference market {
+        ref: market_ref,
+    }
+
+    input vault_in {
+        from: Vaults,
+        ref: vault_ref,
+        redeemer: VaultSpend::Release {},
+    }
+
+    input holdings {
+        from: Trader,
+        min_amount: AnyAsset(shares_policy, share_name, shares) + fees,
+    }
+
+    burn {
+        amount: AnyAsset(shares_policy, share_name, shares),
+        redeemer: SharesMint::Settle {
+            markets: [market_id],
+        },
+    }
+
+    output vault_out {
+        to: Vaults,
+        amount: Ada(remainder_lovelace),
+        datum: VaultDatum {
+            market: market_id,
+        },
+    }
+
+    output {
+        to: Trader,
+        amount: holdings + vault_in - AnyAsset(shares_policy, share_name, shares) - Ada(remainder_lovelace) - fees,
+    }
+
+    validity {
+        since_slot: since_slot,
+    }
+
+    collateral {
+        from: Trader,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: shares_script,
+    }
+}
+
+// ## Book
+
+/// Rest an order on the book. Placing needs no script: the order is just an
+/// output at the book address with its terms inline.
+tx place_order(
+    order: OrderDatum,
+    offer: AnyAsset,
+) {
+    input funding {
+        from: Maker,
+        min_amount: offer + Ada(2000000) + fees,
+    }
+
+    output order_out {
+        to: Book,
+        amount: offer + Ada(2000000),
+        datum: order,
+    }
+
+    output {
+        to: Maker,
+        amount: funding - offer - Ada(2000000) - fees,
+    }
+}
+
+/// Fill part of an ask: take `shares` of the maker's side and pay at least
+/// `payment_lovelace` into the order's continuation.
+tx fill_ask(
+    order_ref: UtxoRef,
+    continued: OrderDatum,
+    share_name: Bytes,
+    shares: Int,
+    payment_lovelace: Int,
+    until_slot: Int,
+) {
+    input order_in {
+        from: Book,
+        ref: order_ref,
+        redeemer: OrderSpend::Fill {},
+    }
+
+    input payment {
+        from: Taker,
+        min_amount: Ada(payment_lovelace) + fees,
+    }
+
+    output order_out {
+        to: Book,
+        amount: order_in - AnyAsset(shares_policy, share_name, shares) + Ada(payment_lovelace),
+        datum: continued,
+    }
+
+    output {
+        to: Taker,
+        amount: payment - Ada(payment_lovelace) - fees + AnyAsset(shares_policy, share_name, shares),
+    }
+
+    validity {
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Taker,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: book_script,
+    }
+}
+
+/// Match a YES bid and a NO bid whose prices add up to at least one unit:
+/// mint `sets` complete sets, hand each maker its side at its price, lock
+/// `sets` units in a vault and keep the spread.
+tx match_bids(
+    market_ref: UtxoRef,
+    market_id: Bytes,
+    yes_bid_ref: UtxoRef,
+    yes_continued: OrderDatum,
+    yes_paid_lovelace: Int,
+    no_bid_ref: UtxoRef,
+    no_continued: OrderDatum,
+    no_paid_lovelace: Int,
+    yes_name: Bytes,
+    no_name: Bytes,
+    sets: Int,
+    collateral_lovelace: Int,
+    until_slot: Int,
+) {
+    reference market {
+        ref: market_ref,
+    }
+
+    reference settings {
+        ref: settings_ref,
+    }
+
+    input yes_bid {
+        from: Book,
+        ref: yes_bid_ref,
+        redeemer: OrderSpend::Fill {},
+    }
+
+    input no_bid {
+        from: Book,
+        ref: no_bid_ref,
+        redeemer: OrderSpend::Fill {},
+    }
+
+    input gas {
+        from: Taker,
+        min_amount: fees,
+    }
+
+    mint {
+        amount: AnyAsset(shares_policy, yes_name, sets) + AnyAsset(shares_policy, no_name, sets),
+        redeemer: SharesMint::Settle {
+            markets: [market_id],
+        },
+    }
+
+    output yes_out {
+        to: Book,
+        amount: yes_bid - Ada(yes_paid_lovelace) + AnyAsset(shares_policy, yes_name, sets),
+        datum: yes_continued,
+    }
+
+    output no_out {
+        to: Book,
+        amount: no_bid - Ada(no_paid_lovelace) + AnyAsset(shares_policy, no_name, sets),
+        datum: no_continued,
+    }
+
+    output vault_out {
+        to: Vaults,
+        amount: Ada(collateral_lovelace),
+        datum: VaultDatum {
+            market: market_id,
+        },
+    }
+
+    output {
+        to: Taker,
+        amount: gas + Ada(yes_paid_lovelace) + Ada(no_paid_lovelace) - Ada(collateral_lovelace) - fees,
+    }
+
+    validity {
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Taker,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: book_script,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: shares_script,
+    }
+}
+
+/// The owner takes an order and everything it accumulated back.
+tx cancel_order(
+    order_ref: UtxoRef,
+) {
+    input order_in {
+        from: Book,
+        ref: order_ref,
+        redeemer: OrderSpend::Cancel {},
+    }
+
+    input gas {
+        from: Maker,
+        min_amount: fees,
+    }
+
+    output {
+        to: Maker,
+        amount: order_in + gas - fees,
+    }
+
+    collateral {
+        from: Maker,
+        min_amount: fees,
+    }
+
+    signers {
+        Maker,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: book_script,
+    }
+}
+
+// ## Optimistic resolution
+
+/// Assert an outcome with a bond. Lands after the close; `assertion` carries
+/// `asserted_at` at or after `until_slot`'s time and the liveness end.
+tx assert_outcome(
+    seed: UtxoRef,
+    seed_tx: Bytes,
+    seed_index: Int,
+    assertion_id: Bytes,
+    market_ref: UtxoRef,
+    assertion: AssertionDatum,
+    bond_lovelace: Int,
+    since_slot: Int,
+    until_slot: Int,
+) {
+    reference market {
+        ref: market_ref,
+    }
+
+    reference settings {
+        ref: settings_ref,
+    }
+
+    input funding {
+        from: Proposer,
+        ref: seed,
+        min_amount: Ada(bond_lovelace) + Ada(2000000) + fees,
+    }
+
+    mint {
+        amount: AnyAsset(resolver_policy, assertion_id, 1),
+        redeemer: ResolverMint::Assert {
+            seed: OutputReference {
+                transaction_id: seed_tx,
+                output_index: seed_index,
+            },
+            output_index: 0,
+        },
+    }
+
+    output assertion_out {
+        to: Assertions,
+        amount: AnyAsset(resolver_policy, assertion_id, 1) + Ada(bond_lovelace) + Ada(2000000),
+        datum: assertion,
+    }
+
+    output {
+        to: Proposer,
+        amount: funding - Ada(bond_lovelace) - Ada(2000000) - fees,
+    }
+
+    validity {
+        since_slot: since_slot,
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Proposer,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: resolver_script,
+    }
+}
+
+/// Challenge a pending assertion before its liveness ends by matching its bond.
+tx dispute(
+    assertion_ref: UtxoRef,
+    disputed: AssertionDatum,
+    bond_lovelace: Int,
+    until_slot: Int,
+) {
+    input assertion_in {
+        from: Assertions,
+        ref: assertion_ref,
+        redeemer: AssertionSpend::Dispute {
+            output_index: 0,
+        },
+    }
+
+    input funding {
+        from: Disputer,
+        min_amount: Ada(bond_lovelace) + fees,
+    }
+
+    output assertion_out {
+        to: Assertions,
+        amount: assertion_in + Ada(bond_lovelace),
+        datum: disputed,
+    }
+
+    output {
+        to: Disputer,
+        amount: funding - Ada(bond_lovelace) - fees,
+    }
+
+    validity {
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Disputer,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: resolver_script,
+    }
+}

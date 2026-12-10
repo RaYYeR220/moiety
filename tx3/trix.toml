@@ -1,0 +1,8 @@
+[protocol]
+name = "moiety"
+version = "0.1.0"
+description = "Conditional-token prediction markets: market creation, complete sets, the batcherless book with mint-match, key and optimistic resolution, redemption."
+main = "main.tx3"
+
+[ledger]
+family = "cardano"

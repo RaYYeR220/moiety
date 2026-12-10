@@ -1,0 +1,20 @@
+# Tx3 component: a declarative description of every Moiety transaction.
+# Part of moiety. Requires the Tx3 toolchain (`trix`):
+#   curl -LsSf https://github.com/tx3-lang/tx3up/releases/download/v0.8.0/tx3up-installer.sh | sh
+#   tx3up install --release sha-3f2296a
+
+# Type-check the protocol and compile it to its interface (TII).
+build:
+    #!/usr/bin/env sh
+    if ! command -v trix >/dev/null 2>&1; then
+      echo "tx3: trix is not installed, skipping (see tx3/Justfile for the install command)"
+      exit 0
+    fi
+    trix check && trix build
+
+# The Tx3 templates are checked against the language; the transactions they
+# describe are exercised end to end by the MeshJS devnet suite.
+test: build
+
+clean:
+    @rm -rf .tx3
