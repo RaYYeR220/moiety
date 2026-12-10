@@ -5,8 +5,25 @@ import type { BuiltTx, MeshWallet } from "@meshsdk/core";
 import { hasBundledBlueprint } from "./blueprint.js";
 import { orderBook } from "./book.js";
 import { chainTime, parseRef, refString } from "./chain.js";
-import { buildLaunchSettings, buildPublishReferenceScripts } from "./client.js";
-import { type AssetClass, LOVELACE, type OrderKind, type Outcome, type ProtocolParams, type Side } from "./codec.js";
+import {
+  buildCourtLaunch,
+  buildCourtTokenMint,
+  buildLaunchSettings,
+  buildPublishReferenceScripts,
+  buildResolutionPublish,
+  buildResolutionRegistration,
+} from "./client.js";
+import {
+  type AssetClass,
+  type Credential,
+  LOVELACE,
+  type OrderKind,
+  type Outcome,
+  type ProtocolParams,
+  type Side,
+} from "./codec.js";
+import { type DaoConfig, listVotes, pollLength, pollPhases } from "./dao.js";
+import { courtStatus, listAssertions } from "./resolver.js";
 import { checkDeployment, type Deployment, SCRIPT_NAMES } from "./deployment.js";
 import { listMarkets, marketPhase, minimumWindows, questionHash } from "./market.js";
 import {
@@ -37,13 +54,18 @@ const USAGE = `usage: moiety <command> [arguments] [options]
 
   status [market]                          deployment, Settings, markets, your holdings
   deploy [--fee-bps 200] [--creation-fee 2000000] [--treasury <addr>] [--bond 10000000]
-         [--liveness 7200] [--court-window 259200] [--min-claim-window 604800]
+         [--liveness 7200] [--court-window 432000] [--min-claim-window 604800]
          [--apply-delay 600]               launch Settings + publish reference scripts
-                                           (devnet defaults: 60 s windows, 10 s delay)
+                                           (devnet: 60 s liveness and claim window,
+                                           300 s court window, 10 s delay)
+  deploy-court [--draft 86400] [--voting 172800] [--tally 86400] [--create 1000] [--cosign 1]
+         [--accept 1000] [--vote 1] [--execute 1000] [--mint 1000000] [--token-window 86400]
+         [--apply-delay 600]               a DAO as the court, its demo court token, and the
+                                           optimistic resolver (devnet: 60 s phases)
   pause | unpause                          propose and apply the pause flag
   create-market --question <text> [--unit 2000000] [--collateral lovelace|<policy>.<name>]
-         [--close 3600] [--resolve-window <s>] [--claim-window <s>] [--resolver <keyhash>]
-                                           windows default to what Settings requires, at
+         [--close 3600] [--resolve-window <s>] [--claim-window <s>]
+         [--resolver <keyhash>|optimistic] windows default to what Settings requires, at
                                            least 1 day to resolve and 30 days to claim
   mint <market> <sets>                     mint complete sets
   burn <market> <sets>                     burn complete sets of an open market
@@ -53,7 +75,18 @@ const USAGE = `usage: moiety <command> [arguments] [options]
   match <yesBid> <noBid> <quantity>        mint-match a YES bid with a NO bid
   resolve <market> <yes|no|invalid>        record the outcome (resolver key)
   redeem <market> [--yes N] [--no N]       redeem shares of a settled market (default: all)
-  sweep <market>                           after the claim deadline, vaults to the treasury`;
+  sweep <market>                           after the claim deadline, vaults to the treasury
+
+  optimistic resolution (markets created with --resolver optimistic):
+  stake <amount>                           open a DAO stake position with court tokens
+  assert <market> <yes|no|invalid>         claim an outcome, locking the market's bond
+  dispute <assertion txHash#index>         dispute it before its liveness ends (same bond)
+  bind-court <assertion>                   open its court poll (and accept it when it can)
+  vote <poll> <yes|no|invalid>             vote a ruling with your stake position
+  close-poll <poll>                        end voting, tally and close (waits for each phase)
+  finalize <assertion>                     after liveness, an undisputed claim resolves
+  rule <assertion>                         apply the court's ruling
+  withdraw-assertion <assertion>           close an assertion that will not resolve the market`;
 
 const OUTCOMES: Record<string, Outcome> = { yes: "YesWins", no: "NoWins", invalid: "Invalid" };
 const SIDES: Record<string, Side> = { yes: "Yes", no: "No" };
@@ -125,9 +158,9 @@ async function submit(provider: ChainProvider, wallet: MeshWallet, built: BuiltT
 async function session() {
   const env = requireEnv();
   const deployment = requireDeployment(env);
-  const { provider, wallet, moiety } = await connect(env, deployment);
+  const { provider, network, wallet, moiety } = await connect(env, deployment);
   await fundOnDevnet(provider, wallet);
-  return { env, deployment, provider, wallet, moiety: moiety! };
+  return { env, deployment, provider, network, wallet, moiety: moiety! };
 }
 
 async function deploy(values: Record<string, string | undefined>): Promise<void> {
@@ -144,7 +177,8 @@ async function deploy(values: Record<string, string | undefined>): Promise<void>
     treasury: values.treasury ?? address,
     bond: int(values.bond ?? "10000000", "--bond"),
     liveness: seconds(values.liveness, devnet ? 60 : 7_200, "--liveness"),
-    courtWindow: seconds(values["court-window"], devnet ? 60 : 259_200, "--court-window"),
+    // At least a court poll (deploy-court's draft + voting + tally) plus a liveness.
+    courtWindow: seconds(values["court-window"], devnet ? 300 : 432_000, "--court-window"),
     minClaimWindow: seconds(values["min-claim-window"], devnet ? 60 : 604_800, "--min-claim-window"),
   };
   // A delay between proposing and applying a change gives users time to react.
@@ -172,6 +206,98 @@ async function deploy(values: Record<string, string | undefined>): Promise<void>
   console.log(`Deployed to ${env.networkName}; recorded in ${path}`);
   console.log(`  settings NFT  ${d.settings.policyId}.${d.settings.tokenName}`);
   for (const name of SCRIPT_NAMES) console.log(`  ${name.padEnd(13)} ${d.scripts[name].hash}`);
+}
+
+async function deployCourt(values: Record<string, string | undefined>): Promise<void> {
+  const { env, deployment, provider, network, wallet, moiety } = await session();
+  if (deployment.resolver) throw new Error("This deployment already has a court and a resolver");
+  const devnet = env.networkName === "devnet";
+  const config: DaoConfig = {
+    thresholds: {
+      create: int(values.create ?? "1000", "--create"),
+      cosign: int(values.cosign ?? "1", "--cosign"),
+      accept: int(values.accept ?? "1000", "--accept"),
+      vote: int(values.vote ?? "1", "--vote"),
+      execute: int(values.execute ?? "1000", "--execute"),
+    },
+    timings: {
+      draftLength: seconds(values.draft, devnet ? 60 : 86_400, "--draft"),
+      votingLength: seconds(values.voting, devnet ? 60 : 172_800, "--voting"),
+      tallyLength: seconds(values.tally, devnet ? 60 : 86_400, "--tally"),
+    },
+  };
+  const settings = await moiety.settings();
+  const needed = pollLength(config.timings) + settings.params.liveness;
+  if (settings.params.courtWindow < needed) {
+    throw new Error(
+      `Moiety's court_window (${settings.params.courtWindow / 1000}s) is shorter than a poll plus a liveness ` +
+        `(${needed / 1000}s): raise it (pause/propose) or shorten the DAO phases.`,
+    );
+  }
+  const path = deploymentPath(env.networkName);
+  const input = { provider, network, wallet };
+  const launch = await buildCourtLaunch({
+    ...input,
+    deployment,
+    config,
+    applyDelay: seconds(values["apply-delay"], devnet ? 10 : 600, "--apply-delay"),
+    tokenMintableUntil: (await moiety.now()) + seconds(values["token-window"], devnet ? 3_600 : 86_400, "--token-window"),
+  });
+  console.log(`Launching the court's DAO Settings: ${await submit(provider, wallet, launch.built)}`);
+  let current = launch.deployment;
+  saveDeployment(current, path);
+  for (let next = await buildResolutionPublish({ ...input, deployment: current }); next; ) {
+    console.log(`Publishing court reference scripts: ${await submit(provider, wallet, next.built)}`);
+    current = next.deployment;
+    saveDeployment(current, path);
+    next = await buildResolutionPublish({ ...input, deployment: current });
+  }
+  const registration = await buildResolutionRegistration({ ...input, deployment: current });
+  console.log(`Registering the resolver's and courts' stake credentials: ${await submit(provider, wallet, registration.built)}`);
+  current = registration.deployment;
+  saveDeployment(current, path);
+  const minted = int(values.mint ?? "1000000", "--mint");
+  const address = await wallet.getChangeAddress();
+  if (minted > 0n) {
+    const built = await buildCourtTokenMint({ ...input, deployment: current, recipients: [{ address, quantity: minted }] });
+    console.log(`Minted ${fmt(minted)} demo court tokens to your wallet: ${await submit(provider, wallet, built)}`);
+  }
+  const t = current.dao!.token;
+  console.log(`Court deployed; recorded in ${path}`);
+  console.log(`  resolver     ${current.resolver!.hash}  (create markets with --resolver optimistic)`);
+  console.log(`  court        yes ${current.court!.yesWins.hash} / no ${current.court!.noWins.hash} / invalid ${current.court!.invalid.hash}`);
+  console.log(`  DAO          proposal ${current.dao!.proposal.hash}`);
+  console.log(`  court token  ${t.policy}.${t.name} (demo token: mintable until ${when(t.mintableUntil)})`);
+}
+
+/** After `waitFor`, run `step`; print what is being waited for. */
+async function at(provider: ChainProvider, time: number, what: string): Promise<void> {
+  if ((await chainTime(provider)) < time) {
+    console.log(`Waiting until ${when(time)} (${what})…`);
+    await waitUntil(provider, time + 1000);
+  }
+}
+
+async function closePoll(name: string): Promise<void> {
+  const { provider, wallet, moiety } = await session();
+  let poll = await moiety.poll(name);
+  const phases = pollPhases(poll.datum);
+  if (poll.datum.status.kind === "Draft") {
+    throw new Error(`The poll is still a draft until ${when(phases.draftEnd)}: accept it (enough cosigning stake) first`);
+  }
+  if (poll.datum.status.kind === "Voting") {
+    await at(provider, phases.votingEnd, "voting ends");
+    console.log(`Voting ended: ${await submit(provider, wallet, await moiety.endVoting(name))}`);
+    poll = await moiety.poll(name);
+  }
+  const votes = await listVotes(provider, moiety.deployment, name);
+  if (votes.length > 0) {
+    console.log(`Tallied ${votes.length} vote(s): ${await submit(provider, wallet, await moiety.tally(name))}`);
+  }
+  await at(provider, phases.tallyEnd, "the tally window closes");
+  const { built, ruling } = await moiety.closePoll(name);
+  console.log(`Poll closed: ${await submit(provider, wallet, built)}`);
+  console.log(ruling ? `  ruling ${ruling}: the court's receipt is minted` : "  no ruling (no strict winner above the execute threshold)");
 }
 
 async function setPaused(paused: boolean): Promise<void> {
@@ -254,6 +380,25 @@ async function status(market?: string): Promise<void> {
         `    ${o.datum.kind.padEnd(3)} ${o.datum.side.padEnd(3)} ${fmt(o.available)} @ ${fmt(o.datum.price)}  ${refString(o.ref)}`,
       );
     }
+    for (const a of await listAssertions(provider, deployment, m.id)) {
+      const court = await courtStatus(provider, deployment, a);
+      const detail =
+        court.stage === "ruled"
+          ? `ruled ${court.ruling}`
+          : court.stage === "draft" || court.stage === "voting" || court.stage === "tally"
+            ? `poll ${court.poll.name} ${court.stage}, tally ends ${when(court.phases.tallyEnd)}`
+            : court.stage === "undisputed"
+              ? `undisputed, liveness ends ${when(a.datum.livenessEnd)}`
+              : court.stage;
+      console.log(`    assertion ${a.datum.outcome} by ${a.datum.proposer.slice(0, 20)}… ${refString(a.ref)}: ${detail}`);
+    }
+  }
+  if (deployment.dao) {
+    const t = deployment.dao.timings;
+    console.log(
+      `Court: resolver ${deployment.resolver!.hash}; DAO phases ${t.draftLength / 1000}/${t.votingLength / 1000}/` +
+        `${t.tallyLength / 1000}s; demo court token ${deployment.dao.token.policy}.${deployment.dao.token.name}`,
+    );
   }
   if (env.mnemonic !== null) {
     const { moiety } = await connect(env, deployment);
@@ -277,6 +422,16 @@ async function main(): Promise<void> {
       "court-window": { type: "string" },
       "min-claim-window": { type: "string" },
       "apply-delay": { type: "string" },
+      draft: { type: "string" },
+      voting: { type: "string" },
+      tally: { type: "string" },
+      create: { type: "string" },
+      cosign: { type: "string" },
+      accept: { type: "string" },
+      vote: { type: "string" },
+      execute: { type: "string" },
+      mint: { type: "string" },
+      "token-window": { type: "string" },
       question: { type: "string" },
       unit: { type: "string" },
       collateral: { type: "string" },
@@ -302,6 +457,8 @@ async function main(): Promise<void> {
       return status(args[0]);
     case "deploy":
       return deploy(values as Record<string, string | undefined>);
+    case "deploy-court":
+      return deployCourt(values as Record<string, string | undefined>);
     case "pause":
       return setPaused(true);
     case "unpause":
@@ -320,9 +477,13 @@ async function main(): Promise<void> {
         : Math.max(2_592_000_000, least.claim);
       const resolveDeadline = closeTime + resolveWindow;
       const claimDeadline = resolveDeadline + claimWindow;
-      const resolver = values.resolver
-        ? { kind: "key" as const, hash: values.resolver }
-        : await moiety.keyCredential();
+      let resolver: Credential;
+      if (values.resolver === "optimistic") {
+        if (!moiety.deployment.resolver) throw new Error("No optimistic resolver deployed: run deploy-court first");
+        resolver = { kind: "script", hash: moiety.deployment.resolver.hash };
+      } else {
+        resolver = values.resolver ? { kind: "key", hash: values.resolver } : await moiety.keyCredential();
+      }
       const { built, marketId } = await moiety.createMarket({
         question: questionHash(values.question),
         collateral: parseAsset(values.collateral ?? "lovelace"),
@@ -416,6 +577,75 @@ async function main(): Promise<void> {
       if (!args[0]) throw new Error("usage: sweep <market>");
       const { provider, wallet, moiety } = await session();
       console.log(`Swept to the treasury: ${await submit(provider, wallet, await moiety.sweep(args[0]))}`);
+      return;
+    }
+    case "stake": {
+      const { provider, wallet, moiety } = await session();
+      const amount = int(args[0], "amount");
+      console.log(`Staked ${fmt(amount)} court tokens: ${await submit(provider, wallet, await moiety.stake(amount))}`);
+      return;
+    }
+    case "assert": {
+      const [market, outcome] = args;
+      if (!market) throw new Error("usage: assert <market> <yes|no|invalid>");
+      const { provider, wallet, moiety } = await session();
+      const { built } = await moiety.assert(market, pick(OUTCOMES, outcome, "outcome"));
+      const txHash = await submit(provider, wallet, built);
+      const out = built.outputs.find((o) => o.label === "assertion")!;
+      const datum = (await moiety.assertion(out)).datum;
+      console.log(`Asserted (tx ${txHash}): ${refString(out)}`);
+      console.log(`  disputes accepted until ${when(datum.livenessEnd)}; then anyone can finalize it`);
+      return;
+    }
+    case "dispute":
+    case "finalize":
+    case "withdraw-assertion": {
+      if (!args[0]) throw new Error(`usage: ${command} <assertion txHash#index>`);
+      const { provider, wallet, moiety } = await session();
+      const ref = parseRef(args[0]);
+      const built =
+        command === "dispute"
+          ? await moiety.dispute(ref)
+          : command === "finalize"
+            ? await moiety.finalize(ref)
+            : await moiety.withdrawAssertion(ref);
+      const txHash = await submit(provider, wallet, built);
+      const out = built.outputs.find((o) => o.label === "assertion");
+      console.log(`${command} done (tx ${txHash})${out ? `; the assertion continues at ${refString(out)}` : ""}`);
+      return;
+    }
+    case "bind-court": {
+      if (!args[0]) throw new Error("usage: bind-court <assertion txHash#index>");
+      const { provider, wallet, moiety } = await session();
+      const { built, poll } = await moiety.bindCourt(parseRef(args[0]));
+      console.log(`Court poll ${poll} opened and bound: ${await submit(provider, wallet, built)}`);
+      console.log(`  the assertion continues at ${refString(built.outputs.find((o) => o.label === "assertion")!)}`);
+      const opened = await moiety.poll(poll);
+      if (opened.datum.status.kind === "Draft" && opened.datum.status.cosigningStake >= opened.datum.thresholds.accept) {
+        console.log(`Accepted for voting: ${await submit(provider, wallet, await moiety.acceptPoll(poll))}`);
+      } else {
+        console.log("  it needs cosigning stake up to the accept threshold before voting opens");
+      }
+      const phases = pollPhases(opened.datum);
+      console.log(`  voting until ${when(phases.votingEnd)}, tally until ${when(phases.tallyEnd)}`);
+      return;
+    }
+    case "vote": {
+      const [poll, ruling] = args;
+      if (!poll) throw new Error("usage: vote <poll> <yes|no|invalid>");
+      const { provider, wallet, moiety } = await session();
+      const built = await moiety.vote(poll, pick(OUTCOMES, ruling, "ruling"));
+      console.log(`Voted: ${await submit(provider, wallet, built)}`);
+      return;
+    }
+    case "close-poll":
+      if (!args[0]) throw new Error("usage: close-poll <poll>");
+      return closePoll(args[0]);
+    case "rule": {
+      if (!args[0]) throw new Error("usage: rule <assertion txHash#index>");
+      const { provider, wallet, moiety } = await session();
+      const { built, ruling } = await moiety.rule(parseRef(args[0]));
+      console.log(`Ruled ${ruling}; the market is resolved: ${await submit(provider, wallet, built)}`);
       return;
     }
     default:

@@ -117,7 +117,8 @@ export type SettingsId = { policyId: string; tokenName: string };
 /** Parameterised Moiety validators, in parameter-chain order. */
 export type MoietyScripts = { market: ScriptInfo; shares: ScriptInfo; book: ScriptInfo };
 
-function scriptInfo(code: string, networkId: number): ScriptInfo {
+/** A script (any CBOR wrapping) with its hash and enterprise address. */
+export function scriptInfo(code: string, networkId: number): ScriptInfo {
   const script: PlutusScript = { code, version: LANGUAGE_VERSION };
   return {
     ...script,
@@ -126,7 +127,8 @@ function scriptInfo(code: string, networkId: number): ScriptInfo {
   };
 }
 
-function applied(blueprint: Blueprint, suffix: string, params: Data[], networkId: number) {
+/** A blueprint validator with its parameters applied. */
+export function applied(blueprint: Blueprint, suffix: string, params: Data[], networkId: number) {
   const { compiledCode } = findValidator(blueprint, suffix);
   return scriptInfo(applyParamsToScript(compiledCode, params, "Mesh"), networkId);
 }

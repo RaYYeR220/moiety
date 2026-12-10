@@ -16,6 +16,7 @@ import {
   unspendableAddress,
 } from "./blueprint.js";
 import type { OutRef, Side } from "./codec.js";
+import type { CourtDeployment, DaoDeployment } from "./dao.js";
 import { type SettingsDeployment, settingsRefFor } from "./settings.js";
 
 // A Moiety deployment: one Settings instance and the market, shares and book
@@ -49,8 +50,14 @@ export type Deployment = {
   /** The blueprint the hashes were derived from. */
   blueprint: { compiler: string | null; plutusVersion: string | null };
   /** Transactions that created the deployment. */
-  transactions: { settings: string | null; referenceScripts: string | null };
+  transactions: { settings: string | null; referenceScripts: string | null; court?: string[] };
   deployedAt: string | null;
+  /** The DAO acting as the court of the optimistic resolver (see dao.ts). */
+  dao?: DaoDeployment;
+  /** The three court ruling scripts. */
+  court?: CourtDeployment;
+  /** The optimistic resolver: markets naming `Script(resolver.hash)` resolve through it. */
+  resolver?: DeployedScript;
 };
 
 /**

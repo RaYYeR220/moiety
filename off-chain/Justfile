@@ -59,7 +59,7 @@ unpause: _install
     @npm run --silent start -- unpause
 
 # Options: [--unit 2000000] [--collateral lovelace|<policy>.<name>] [--close 3600]
-#   [--resolve-window <s>] [--claim-window <s>] [--resolver <keyhash>]
+#   [--resolve-window <s>] [--claim-window <s>] [--resolver <keyhash>|optimistic]
 # --question "<text>" [options]: open a market (you resolve it unless --resolver).
 create-market *args: _install
     @npm run --silent start -- create-market "$@"
@@ -99,6 +99,50 @@ redeem *args: _install
 # <market>: after the claim deadline, send its vaults to its treasury.
 sweep *args: _install
     @npm run --silent start -- sweep "$@"
+
+# --- Optimistic resolution (markets created with --resolver optimistic) ---
+
+# Options: [--draft <s>] [--voting <s>] [--tally <s>] [--create N] [--cosign N]
+#   [--accept N] [--vote N] [--execute N] [--mint N] [--token-window <s>] [--apply-delay <s>]
+# A DAO court (demo court token), its three rulings and the resolver.
+deploy-court *args: _install
+    @npm run --silent start -- deploy-court "$@"
+
+# <amount>: open a DAO stake position with court tokens.
+stake *args: _install
+    @npm run --silent start -- stake "$@"
+
+# <market> <yes|no|invalid>: claim an outcome, locking the market's bond.
+assert *args: _install
+    @npm run --silent start -- assert "$@"
+
+# <assertion txHash#index>: dispute it before its liveness ends (same bond).
+dispute *args: _install
+    @npm run --silent start -- dispute "$@"
+
+# <assertion txHash#index>: open its court poll in the same transaction (and accept it).
+bind-court *args: _install
+    @npm run --silent start -- bind-court "$@"
+
+# <poll> <yes|no|invalid>: vote a ruling with your stake position.
+vote *args: _install
+    @npm run --silent start -- vote "$@"
+
+# <poll>: end voting, tally and close it (waits for each phase); the winner mints its receipt.
+close-poll *args: _install
+    @npm run --silent start -- close-poll "$@"
+
+# <assertion txHash#index>: after liveness, an undisputed claim resolves the market.
+finalize *args: _install
+    @npm run --silent start -- finalize "$@"
+
+# <assertion txHash#index>: apply the court's ruling (resolves the market).
+rule *args: _install
+    @npm run --silent start -- rule "$@"
+
+# <assertion txHash#index>: close an assertion that will not resolve its market.
+withdraw-assertion *args: _install
+    @npm run --silent start -- withdraw-assertion "$@"
 
 clean:
     @rm -rf node_modules dist

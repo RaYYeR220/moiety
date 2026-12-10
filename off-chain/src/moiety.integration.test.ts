@@ -1,27 +1,18 @@
-import { existsSync } from "node:fs";
-
-import { config as loadDotenv } from "dotenv";
 import {
   type BuiltTx,
   guard,
-  MeshWallet,
   mint,
   type NativeScript,
   type NetworkInput,
   output,
-  type PartEntry,
   resolveNativeScriptHash,
-  type TxPart,
   TxBuilder,
-  TxError,
   validity,
-  YaciProvider,
 } from "@meshsdk/core";
 import { beforeAll, describe, expect, it } from "vitest";
 
-import { hasBundledBlueprint } from "./blueprint.js";
 import { fillOrderParts } from "./book.js";
-import { chainTime, flattenParts, paymentKeyHash, quantityOf, utf8Hex } from "./chain.js";
+import { flattenParts, quantityOf, utf8Hex } from "./chain.js";
 import { buildLaunchSettings, buildPublishReferenceScripts, Moiety } from "./client.js";
 import {
   type AssetClass,
@@ -33,7 +24,8 @@ import {
 } from "./codec.js";
 import { type Deployment, shareUnit } from "./deployment.js";
 import { questionHash, resolveMarketParts } from "./market.js";
-import { brewMnemonic, createWallet, resolveNetwork, waitForTx, waitUntil } from "./node.js";
+import { type Actor as DevnetActor, canRun, Devnet, mustFail, replacing } from "./devnet.helpers.js";
+import { waitUntil } from "./node.js";
 import { listVaults, mintSetsParts, redeemParts, sweepParts, vaultOutput } from "./shares.js";
 
 // The whole Moiety lifecycle on a real local devnet (Yaci DevKit): launch
@@ -41,22 +33,14 @@ import { listVaults, mintSetsParts, redeemParts, sweepParts, vaultOutput } from 
 // market, mint, trade on the book (partial fills of an ask and a bid, a
 // mint-match of opposite bids, a cancel), resolve YesWins, redeem winners net
 // of the fee, burn losers for nothing, refund the unresolved market as
-// Invalid, sweep it after its claim deadline. Five transactions that break a
+// Invalid, sweep it after its claim deadline. Six transactions that break a
 // validator rule are built without local evaluation and must be refused by
 // the node.
 //
 // Runs only when a devnet is up (INDEXER_URL, set by the devnet component's
 // `just test`) and the blueprint is bundled; skips otherwise.
 
-for (const path of ["../.env", ".env.local", ".env"]) {
-  if (existsSync(path)) loadDotenv({ path, override: false });
-}
-const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
-const adminUrl = (process.env.YACI_ADMIN_URL ?? "http://localhost:10000").trim();
-const canRun = indexerUrl !== "" && hasBundledBlueprint();
-const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
-
-if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
+if (mustFail) {
   describe("Moiety on a Yaci devnet", () => {
     it("must run under CARDANO_INIT_REQUIRE_DEVNET (devnet is live)", () => {
       throw new Error("Devnet is live but no bundled blueprint: build the on-chain component first.");
@@ -70,10 +54,11 @@ const UNIT_B = 1000n;
 const FEE_BPS = 200;
 const STEP = 120_000;
 
-type Actor = { name: string; wallet: MeshWallet; address: string; key: string; moiety: Moiety };
+type Actor = DevnetActor & { moiety: Moiety };
 
 (canRun ? describe : describe.skip)("Moiety on a Yaci devnet", () => {
-  const provider = new YaciProvider(indexerUrl, adminUrl);
+  const devnet = new Devnet();
+  const { provider } = devnet;
   let network: NetworkInput;
   let deployment: Deployment;
   let admin: Actor, alice: Actor, bob: Actor, carol: Actor, dave: Actor;
@@ -83,22 +68,12 @@ type Actor = { name: string; wallet: MeshWallet; address: string; key: string; m
   let marketB: string; // token collateral, left unresolved
   const orders: Record<string, { txHash: string; outputIndex: number }> = {};
 
-  const now = () => chainTime(provider);
-  const actor = async (name: string, wallet: MeshWallet): Promise<Actor> => {
-    const address = await wallet.getChangeAddress();
-    return { name, wallet, address, key: paymentKeyHash(address), moiety: undefined as never };
-  };
+  const now = () => devnet.now();
   const withClient = (a: Actor) => {
     a.moiety = new Moiety({ provider, network, wallet: a.wallet, deployment });
   };
-
-  /** Sign with every given wallet, submit, wait until the payer sees it. */
-  async function submit(built: BuiltTx, payer: Actor, ...others: Actor[]): Promise<string> {
-    await built.sign({ signers: [payer.wallet, ...others.map((o) => o.wallet)], partial: false });
-    await built.submit();
-    await waitForTx(provider, built.txHash, payer.address);
-    return built.txHash;
-  }
+  const submit = (built: BuiltTx, payer: Actor, ...others: Actor[]) => devnet.submit(built, payer, ...others);
+  const expectNodeRejects = devnet.expectNodeRejects.bind(devnet);
 
   const position = async (a: Actor, market: string) =>
     (await a.moiety.positions()).find((p) => p.market === market) ?? { market, yes: 0n, no: 0n };
@@ -108,90 +83,13 @@ type Actor = { name: string; wallet: MeshWallet; address: string; key: string; m
   const balance = async (address: string, unit: string) =>
     (await provider.fetchAddressUTxOs(address)).reduce((t, u) => t + quantityOf(u, unit), 0n);
 
-  // ---- breaking a rule: the node must refuse the transaction
-
-  /** Drop the parts `match` selects and append `by` in their place. */
-  const replacing = (entries: PartEntry[], match: (p: TxPart) => boolean, by: PartEntry[]) => {
-    const kept = flattenParts(entries).filter((p) => !match(p));
-    return [...kept, ...by];
-  };
-
-  /**
-   * The parts must fail local evaluation in the part labelled `failing`; built
-   * without evaluation (fixed budgets), signed and submitted, the node must
-   * refuse them. Returns the node's message.
-   */
-  async function expectNodeRejects(parts: PartEntry[], payer: Actor, failing: RegExp, ...others: Actor[]) {
-    const local = new TxBuilder({ network, provider });
-    let localError: unknown;
-    await local.build(parts, { payer: payer.wallet }).catch((e: unknown) => (localError = e));
-    expect(TxError.is(localError, "EVALUATION_FAILED"), `local evaluation must fail: ${String(localError)}`).toBe(true);
-    const failures = (localError as { details: { failures: { label?: string }[] } }).details.failures;
-    expect(failures.map((f) => f.label ?? "").some((l) => failing.test(l)), JSON.stringify(failures)).toBe(true);
-
-    const unchecked = new TxBuilder({ network, provider, evaluator: null });
-    const { params } = await unchecked.chain();
-    const flat = flattenParts(parts);
-    const scripted = flat.filter((p) => (p as { witness?: { type?: string } }).witness?.type === "plutus");
-    const mem = ((BigInt(params.maxTxExMem) * 9n) / 10n / BigInt(scripted.length)).toString();
-    const steps = ((BigInt(params.maxTxExSteps) * 9n) / 10n / BigInt(scripted.length)).toString();
-    const budgeted = flat.map((p) => {
-      const witness = (p as { witness?: { type?: string; redeemer?: object } }).witness;
-      if (witness?.type !== "plutus") return p;
-      return { ...p, witness: { ...witness, redeemer: { ...witness.redeemer, exUnits: { mem, steps } } } } as TxPart;
-    });
-    const built = await unchecked.build(budgeted, { payer: payer.wallet });
-    await built.sign({ signers: [payer.wallet, ...others.map((o) => o.wallet)], partial: false });
-    let nodeError: unknown;
-    await built.submit().catch((e: unknown) => (nodeError = e));
-    expect(nodeError, "the node accepted a transaction that breaks a validator rule").toBeDefined();
-    const describeError = (e: unknown): string => {
-      if (e === undefined || e === null) return "";
-      const own = e instanceof Error ? e.message : JSON.stringify(e);
-      const details = (e as { details?: unknown }).details;
-      return [own, details ? JSON.stringify(details) : "", describeError((e as { cause?: unknown }).cause)].join(" | ");
-    };
-    const message = describeError(nodeError).replaceAll("\\", "");
-    // The ledger's phase-2 verdict: a script flagged valid failed.
-    expect(message).toMatch(/ValidationTagMismatch \(IsValid True\) \(FailedUnexpectedly \(PlutusFailure/);
-    // ...because the validator said no, not because it ran out of budget.
-    expect(message).not.toMatch(/insufficient budget|ExBudget|out of budget/i);
-    const verdict = /The machine terminated[^."]*\.?/.exec(message)?.[0] ?? "";
-    console.log(`  node refused (${failing.source}): ValidationTagMismatch / PlutusFailure. ${verdict}`);
-    expect(await provider.fetchUTxOs(built.txHash).catch(() => [])).toEqual([]);
-    return message;
-  }
-
   beforeAll(async () => {
-    network = await resolveNetwork(
-      { network: "preview", networkName: "devnet", networkId: 0, provider: { kind: "yaci", url: indexerUrl, adminUrl }, mnemonic: null },
-      provider,
-    );
-    const make = async (name: string) => actor(name, await createWallet(provider, 0, brewMnemonic()));
+    await devnet.init();
+    network = devnet.network;
+    const make = async (name: string) => ({ ...(await devnet.actor(name)), moiety: undefined as never }) as Actor;
     [admin, alice, bob, carol, dave] = await Promise.all(["admin", "alice", "bob", "carol", "dave"].map(make));
     treasury = (await make("treasury")).address;
-    // A small UTxO for collateral plus a large one each (Yaci tops up in ADA;
-    // its faucet now and then refuses a request while the last one settles).
-    const topup = async (address: string, ada: string) => {
-      for (let tries = 0; ; tries++) {
-        try {
-          return await provider.addressTopup(address, ada);
-        } catch (err) {
-          if (tries >= 5) throw err;
-          await new Promise((r) => setTimeout(r, 2000));
-        }
-      }
-    };
-    for (const a of [admin, alice, bob, carol, dave]) {
-      await topup(a.address, "20");
-      await topup(a.address, a === admin ? "5000" : "2000");
-    }
-    for (const a of [admin, alice, bob, carol, dave]) {
-      for (let tries = 0; (await provider.fetchAddressUTxOs(a.address)).length < 2; tries++) {
-        if (tries > 60) throw new Error(`the faucet did not fund ${a.name}`);
-        await new Promise((r) => setTimeout(r, 1000));
-      }
-    }
+    await devnet.fund([admin, alice, bob, carol, dave], (a) => (a === admin ? "5000" : "2000"));
   }, 300_000);
 
   it("launches Settings and publishes the validators as reference scripts", async () => {

@@ -22,8 +22,9 @@ It is a development/testing tool, never deployed, which is why it fills the
 wait until the chain is advancing and the faucet can fund an address → run
 `integration.test.mjs` → run the off-chain suite, whose
 `*.integration.test.ts` files exercise the whole Moiety lifecycle on this
-devnet → always tear down). `just dev` is only for interactive work where you
-want a devnet to stay up.
+devnet (markets, shares and the book; optimistic resolution with a DAO court)
+→ always tear down). `just dev` is only for interactive work where you want a
+devnet to stay up.
 
 Both start the devnet with one-hour epochs (`--epoch-length 3600`): with the
 default 10-minute epochs, the Yaci Store bundled with DevKit 0.12.0 stops
