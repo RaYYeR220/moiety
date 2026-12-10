@@ -1,11 +1,19 @@
-// Library entry point. Re-exports the framework-agnostic core so the package
-// can be imported from a backend or a frontend:
+// Library entry point: the browser-safe core of the Moiety off-chain package.
 //
-//   import { GiftCardContract, ProtocolSettings } from "moiety-off-chain";
+//   import { Moiety, createMarketParts, decodeMarketDatum } from "moiety-off-chain";
 //
-// Node-only helpers (reading the blueprint from disk, building a wallet from
-// environment variables, persisting the Settings deployment) live behind the
-// "moiety-off-chain/node" subpath so they never reach a browser
-// bundle.
-export * from "./contract.js";
+// Every action is available as library-style parts (`<action>Parts(params)`
+// returning Mesh `PartEntry[]`, built with a Mesh `TxBuilder`) and through the
+// `Moiety` client, which reads what an action needs from chain first.
+// Node-only helpers (environment, wallet from a mnemonic, the deployment file)
+// live behind the "moiety-off-chain/node" subpath so they never reach a
+// browser bundle.
+export * from "./blueprint.js";
+export * from "./book.js";
+export * from "./chain.js";
+export * from "./client.js";
+export * from "./codec.js";
+export * from "./deployment.js";
+export * from "./market.js";
 export * from "./settings.js";
+export * from "./shares.js";

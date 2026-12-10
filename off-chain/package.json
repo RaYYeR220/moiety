@@ -1,7 +1,7 @@
 {
   "name": "moiety-off-chain",
   "version": "0.0.0",
-  "description": "Off-chain GiftCard + contracts-library Settings bindings for moiety — importable as a library",
+  "description": "Moiety off-chain: MeshJS transaction parts, client and CLI for the market, shares and order-book validators, gated by a contracts-library Settings instance. Importable as a library.",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
