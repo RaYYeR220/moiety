@@ -10,6 +10,7 @@ import {
   pubKeyAddress,
   resolveNativeScriptHash,
   serializeAddressObj,
+  spend,
   type TxPart,
   type UTxO,
   validity,
@@ -17,6 +18,7 @@ import {
 } from "@meshsdk/core";
 import {
   acceptDraftParts,
+  createPositionRedeemer,
   createStakePositionParts,
   daoSettingsToData,
   endProposalParts,
@@ -34,6 +36,8 @@ import {
   settingsScript,
   settingsScriptAddress,
   type StakePositionDatum,
+  stakePositionDatumToData,
+  stakeRedeemerToData,
   stakeScript,
   tallyParts,
   type VoteDatum,
@@ -41,7 +45,7 @@ import {
   voteScript,
 } from "@contracts-library/meshjs";
 
-import { type CourtEffects, courtEffectsToData } from "./assertion.js";
+import { assertionSpendToData, type CourtEffects, courtEffectsToData } from "./assertion.js";
 import { applied, LANGUAGE_VERSION, requireBlueprint, scriptInfo, type ScriptInfo } from "./blueprint.js";
 import { DEFAULT_COINS_PER_UTXO_SIZE, flattenParts, minLovelace, quantityOf } from "./chain.js";
 import { type Credential, decodeCredential, type Outcome, outcomeToData, type PlutusJson } from "./codec.js";
@@ -58,7 +62,15 @@ import type { SettingsDeployment } from "./settings.js";
 //
 // Parameter chain: DAO settings (seed, key, delay) → stake/proposal/vote
 // (court token, DAO settings NFT) → court(proposal_policy, ruling) ×3 →
-// resolver(market_policy, proposal_policy, CourtEffects).
+// resolver(market_policy, proposal_policy, stake_policy, CourtEffects).
+//
+// The court seat: a DAO stake position owned by Script(resolver), holding
+// enough court tokens to open polls. The resolver lets it open exactly the
+// poll of the one dispute in a transaction (or take a deposit), so anyone can
+// dispute without DAO stake of their own. A stake position's owner is the
+// payment credential of the UTxO its creation spends: a seat is created by
+// spending a plain ada UTxO at the resolver's address (`OpenSeat`, see
+// `seatSeedParts` and `openSeatParts`).
 
 /** Poll option of each ruling: the order of a court poll's `results`. */
 export const RULINGS: readonly Outcome[] = ["YesWins", "NoWins", "Invalid"];
@@ -91,6 +103,11 @@ export type DaoDeployment = {
   stake: DeployedScript;
   proposal: DeployedScript;
   vote: DeployedScript;
+  /**
+   * The court seat, once opened: its stake NFT name (how it is found; its UTxO
+   * moves with every poll it opens) and the UTxO it was created at.
+   */
+  seat?: { name: string; createdAt: { txHash: string; outputIndex: number } };
 };
 
 /** The three court ruling scripts. */
@@ -141,15 +158,21 @@ export function courtScript(proposalPolicy: string, ruling: Outcome, networkId: 
   return applied(blueprint, "court.withdraw", [proposalPolicy, outcomeToData(ruling)], networkId);
 }
 
-/** `resolver(market_policy, proposal_policy, court)`. */
+/** `resolver(market_policy, proposal_policy, stake_policy, court)`. */
 export function resolverScript(
   marketPolicy: string,
   proposalPolicy: string,
+  stakePolicy: string,
   court: CourtEffects,
   networkId: number,
   blueprint = requireBlueprint(),
 ) {
-  return applied(blueprint, "resolver.mint", [marketPolicy, proposalPolicy, courtEffectsToData(court)], networkId);
+  return applied(
+    blueprint,
+    "resolver.mint",
+    [marketPolicy, proposalPolicy, stakePolicy, courtEffectsToData(court)],
+    networkId,
+  );
 }
 
 /** Every script of the court and the resolver, compiled. */
@@ -185,7 +208,7 @@ function deriveResolution(
     invalid: courtScript(proposal.hash, "Invalid", networkId),
   };
   const effects = { yesWins: court.yesWins.hash, noWins: court.noWins.hash, invalid: court.invalid.hash };
-  const resolver = resolverScript(marketPolicy, proposal.hash, effects, networkId);
+  const resolver = resolverScript(marketPolicy, proposal.hash, stake.hash, effects, networkId);
   return { daoSettings: settingsInfo, stake, proposal, vote, court, resolver };
 }
 
@@ -654,6 +677,162 @@ export function stakeParts(p: {
       networkId: p.deployment.networkId,
     }),
   );
+}
+
+// ---------------------------------------------------------------- the court seat
+
+/** Locks the seat must hold before the resolver lets a deposit prune it (`seat_prune_threshold`). */
+export const SEAT_PRUNE_THRESHOLD = 16;
+
+/** The resolver's withdraw-0: how it authorizes resolutions and every use of the seat. */
+export function resolverWithdrawalPart(deployment: Deployment): TxPart {
+  const r = deployment.resolver;
+  if (!r) throw new Error("This deployment has no resolver");
+  return withdrawal.plutus({
+    label: "resolver",
+    script: resolverScriptInput(deployment),
+    redeemer: { data: mConStr0([]) },
+    amount: 0n,
+  });
+}
+
+function resolverScriptInput(deployment: Deployment) {
+  const r = deployment.resolver!;
+  return r.reference
+    ? { reference: r.reference, scriptHash: r.hash, version: LANGUAGE_VERSION }
+    : { code: resolutionScripts(deployment).resolver.code, version: LANGUAGE_VERSION };
+}
+
+/**
+ * The seed of a court seat: a plain ada UTxO (no datum, no tokens) at the
+ * resolver's address. The resolver lets it go only into a seat named after it
+ * (`openSeatParts`), which is how a stake position comes to be owned by the
+ * resolver: the DAO's stake policy takes the owner from the spent UTxO.
+ */
+export function seatSeedParts(deployment: Deployment, lovelace = 2_000_000n): TxPart[] {
+  const r = deployment.resolver;
+  if (!r) throw new Error("This deployment has no resolver");
+  return [output({ label: "seat-seed", address: r.address, value: { lovelace } })];
+}
+
+/** Whether a UTxO can seed a seat: at the resolver's address, ada only, no datum. */
+export function isSeatSeed(deployment: Deployment, utxo: UTxO): boolean {
+  return (
+    utxo.output.address === deployment.resolver?.address &&
+    utxo.output.amount.every((a) => a.unit === "lovelace") &&
+    !utxo.output.plutusData &&
+    !utxo.output.dataHash
+  );
+}
+
+/** Plain ada UTxOs waiting at the resolver's address to seed a seat. */
+export async function seatSeeds(fetcher: IFetcher, deployment: Deployment): Promise<UTxO[]> {
+  if (!deployment.resolver) return [];
+  const utxos = await fetcher.fetchAddressUTxOs(deployment.resolver.address);
+  return utxos.filter((u) => isSeatSeed(deployment, u));
+}
+
+/**
+ * Open a court seat: spend `seed` (see `seatSeedParts`) with `OpenSeat` and
+ * mint the DAO stake position named after it, owned by Script(resolver),
+ * holding `amount` court tokens (from the payer). `lovelace` leaves room for
+ * the locks every poll the seat opens adds to its datum (a deposit may prune
+ * them only once `SEAT_PRUNE_THRESHOLD` have piled up).
+ */
+export function openSeatParts(p: { deployment: Deployment; seed: UTxO; amount: bigint; lovelace?: bigint }): TxPart[] {
+  const { deployment } = p;
+  const dao = deployment.dao!;
+  if (!isSeatSeed(deployment, p.seed)) {
+    throw new Error("A seat is seeded by a plain ada UTxO (no datum, no tokens) at the resolver's address");
+  }
+  const s = resolutionScripts(deployment);
+  const name = nftNameFromRef(p.seed.input);
+  const datum: StakePositionDatum = { owner: { kind: "script", hash: deployment.resolver!.hash }, delegatee: null, locks: [] };
+  return preferReferenceScripts(deployment, [
+    spend.plutus({
+      label: "seat-seed",
+      utxo: p.seed,
+      script: resolverScriptInput(deployment),
+      redeemer: { data: assertionSpendToData({ kind: "OpenSeat" }) },
+      datum: "none",
+    }),
+    mint.plutus({
+      label: "seat-nft",
+      script: { code: s.stake.code, version: LANGUAGE_VERSION },
+      redeemer: { data: (tx) => createPositionRedeemer(p.seed.input, tx.output("seat")) },
+      assets: { [name]: 1n },
+    }),
+    output({
+      label: "seat",
+      address: dao.stake.address,
+      value: {
+        lovelace: p.lovelace ?? 15_000_000n,
+        [dao.stake.hash + name]: 1n,
+        [courtTokenUnit(deployment)]: p.amount,
+      },
+      datum: { type: "inline", data: stakePositionDatumToData(datum) },
+    }),
+  ]);
+}
+
+/** The deployment recording the seat that `openSeatParts(seed)` created in `built`. */
+export function withSeat(
+  deployment: Deployment,
+  seed: UTxO,
+  built: { outputs: readonly { label?: string; txHash: string; outputIndex: number }[] },
+): Deployment {
+  const out = built.outputs.find((o) => o.label === "seat");
+  if (!out) throw new Error("The transaction created no seat");
+  const seat = { name: nftNameFromRef(seed.input), createdAt: { txHash: out.txHash, outputIndex: out.outputIndex } };
+  return { ...deployment, dao: { ...deployment.dao!, seat } };
+}
+
+/** The court seat's current UTxO, or null before it is opened. */
+export async function findSeat(fetcher: IFetcher, deployment: Deployment): Promise<StakeRef | null> {
+  const seat = deployment.dao?.seat;
+  if (!seat) return null;
+  const all = await stakePositions(fetcher, deployment);
+  return (
+    all.find((s) => s.name === seat.name && s.datum.owner.kind === "script" && s.datum.owner.hash === deployment.resolver!.hash) ??
+    null
+  );
+}
+
+/**
+ * A deposit into the seat (`amount` more court tokens, possibly none), which
+ * prunes its expired locks; authorized by the resolver's withdraw-0 once the
+ * seat holds `SEAT_PRUNE_THRESHOLD` locks.
+ */
+export function seatDepositParts(p: { deployment: Deployment; seat: StakeRef; amount: bigint; validFrom: number }): TxPart[] {
+  if (p.seat.datum.locks.length < SEAT_PRUNE_THRESHOLD) {
+    throw new Error(`The seat takes a deposit only once it holds ${SEAT_PRUNE_THRESHOLD} locks`);
+  }
+  return composeSeatDepositParts(p);
+}
+
+/** The seat deposit exactly as `seatDepositParts` composes it, without its client-side check. */
+export function composeSeatDepositParts(p: { deployment: Deployment; seat: StakeRef; amount: bigint; validFrom: number }): TxPart[] {
+  const s = resolutionScripts(p.deployment);
+  const unit = courtTokenUnit(p.deployment);
+  const value: Record<string, bigint> = Object.fromEntries(p.seat.utxo.output.amount.map((a) => [a.unit, BigInt(a.quantity)]));
+  value[unit] = (value[unit] ?? 0n) + p.amount;
+  const datum: StakePositionDatum = { ...p.seat.datum, locks: p.seat.datum.locks.filter((l) => l.unlockTime > p.validFrom) };
+  return preferReferenceScripts(p.deployment, [
+    spend.plutus({
+      label: "seat-in",
+      utxo: p.seat.utxo,
+      script: { code: s.stake.code, version: LANGUAGE_VERSION },
+      redeemer: { data: stakeRedeemerToData({ kind: "Deposit" }) },
+    }),
+    output({
+      label: "seat",
+      address: p.seat.utxo.output.address,
+      value: value as Record<string, bigint> & { lovelace: bigint },
+      datum: { type: "inline", data: stakePositionDatumToData(datum) },
+    }),
+    resolverWithdrawalPart(p.deployment),
+    validity({ from: p.validFrom }),
+  ]);
 }
 
 /** The stake datum after creating poll `poll` (its draft lock goes first). */

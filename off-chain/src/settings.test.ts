@@ -102,6 +102,10 @@ describe("Settings", () => {
     });
     expect(lovelace).toBeGreaterThan(withPending);
     expect(() => launchSettingsParts({ seed, authKeyHash: KEY, applyDelay: 0, params: { ...PARAMS, feeBps: 5000 }, networkId: 0 })).toThrow(/fee_bps/);
+    // Values new markets would refuse (the market validator's floors).
+    for (const low of [{ bond: 999_999n }, { liveness: 9_999 }, { minClaimWindow: 9_999 }]) {
+      expect(() => launchSettingsParts({ seed, authKeyHash: KEY, applyDelay: 0, params: { ...PARAMS, ...low }, networkId: 0 })).toThrow(/at least/);
+    }
   });
 
   it("proposes after the validity window plus the apply delay, then applies", () => {

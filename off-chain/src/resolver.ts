@@ -1,6 +1,5 @@
 import {
   type IFetcher,
-  mConStr0,
   mint,
   output,
   type PartEntry,
@@ -10,7 +9,6 @@ import {
   type TxPart,
   type UTxO,
   validity,
-  withdrawal,
 } from "@meshsdk/core";
 import { createProposalParts } from "@contracts-library/meshjs";
 
@@ -36,6 +34,7 @@ import {
   type PollRef,
   preferReferenceScripts,
   resolutionScripts,
+  resolverWithdrawalPart,
   RULINGS,
   courtFor,
   type StakeRef,
@@ -45,11 +44,13 @@ import { marketIdFromSeed, type MarketRef, resolveMarketParts } from "./market.j
 
 // The optimistic resolver. Anyone asserts an outcome for a market that names
 // the resolver, locking the market's bond; anyone may dispute it before its
-// liveness ends, locking the same bond; a dispute is taken to the court (a
-// DAO poll opened in the very transaction that binds it). An undisputed
-// assertion finalizes after its liveness; a disputed one is ruled on from the
-// court's receipt. The side the outcome agrees with takes both bonds, paid in
-// an output tagged with the assertion's out ref. Browser-safe.
+// liveness ends, locking the same bond and opening the court in the same
+// transaction (a DAO poll, from the protocol's court seat or the disputer's
+// own stake position). An undisputed assertion finalizes after its liveness
+// and its bond goes home; a disputed one is ruled on from the court's
+// receipt, and the side the ruling agrees with takes both bonds but half of
+// one, which goes to the market's treasury. Bond payouts are tagged with the
+// assertion's out ref. Browser-safe.
 
 /** An assertion UTxO, decoded. */
 export type AssertionRef = {
@@ -107,17 +108,34 @@ const retire = (deployment: Deployment, a: AssertionRef) =>
     assets: { [a.id]: -1n },
   });
 
-const resolverWithdrawal = (deployment: Deployment) =>
-  withdrawal.plutus({
-    label: "resolver",
-    script: resolverInput(deployment),
-    redeemer: { data: mConStr0([]) },
-    amount: 0n,
-  });
+const resolverWithdrawal = resolverWithdrawalPart;
 
 /** A bond payout: lovelace to `address`, tagged with the assertion's out ref. */
 const payout = (a: AssertionRef, address: string, lovelace: bigint, label = "payout") =>
   output({ label, address, value: { lovelace }, datum: { type: "inline", data: assertionTagToData(a.ref) } });
+
+/**
+ * The bonds of a dispute decided by a ruling or by the market's outcome: the
+ * side the truth agrees with takes everything held but half a bond (under the
+ * assertion's tag); that half goes to the market's treasury, tagged
+ * `ForfeitOf` the assertion. Losing a dispute always costs half a bond.
+ */
+function decidedPayouts(a: AssertionRef, outcome: Outcome, treasury: string, coinsPerUtxoSize?: number): TxPart[] {
+  const slashed = a.datum.bond / 2n;
+  return [
+    payout(a, bondWinner(a.datum, outcome), a.held - slashed),
+    outputAtLeast(
+      {
+        label: "forfeit",
+        address: treasury,
+        value: {},
+        datum: { type: "inline", data: treasuryTagToData({ kind: "ForfeitOf", assertion: a.id }) },
+      },
+      slashed,
+      coinsPerUtxoSize ?? DEFAULT_COINS_PER_UTXO_SIZE,
+    ),
+  ];
+}
 
 /** Who takes the bonds when the truth is `outcome`. */
 export function bondWinner(datum: AssertionDatum, outcome: Outcome): string {
@@ -187,65 +205,63 @@ export function assertParts(p: {
   ]);
 }
 
-/**
- * Dispute a pending assertion before its liveness ends, adding the same bond.
- * `validUntil` (a slot start, at or before the liveness end) becomes
- * `disputed_at`.
- */
-export function disputeParts(p: {
+/** What a dispute transaction is made of. */
+export type DisputeInput = {
   deployment: Deployment;
   assertion: AssertionRef;
   market: MarketRef;
   /** Receives the bonds if the dispute is upheld (bech32). */
   disputer: string;
+  /**
+   * The stake position that opens the court's poll: the protocol's court seat
+   * (the resolver authorizes it), or a position the disputer owns (its key
+   * signs).
+   */
+  stake: StakeRef;
+  /** The DAO's live settings (its UTxO, thresholds and timings). */
+  dao: DaoConfig & { utxo: UTxO };
+  validFrom: number;
+  /** A slot start, at or before the liveness end: `disputed_at` and the poll's start. */
   validUntil: number;
-  validFrom?: number;
   coinsPerUtxoSize?: number;
-}): TxPart[] {
-  const { deployment, assertion: a, market } = p;
+};
+
+/** Whether a stake position is the court seat (owned by the resolver). */
+const isSeat = (deployment: Deployment, stake: StakeRef) =>
+  stake.datum.owner.kind === "script" && stake.datum.owner.hash === deployment.resolver?.hash;
+
+/**
+ * Dispute a pending assertion before its liveness ends: match its bond and
+ * open the court in the same transaction, a DAO poll whose options are the
+ * three rulings, started at `validUntil` and named after `stake`'s input. The
+ * poll and a liveness must end before the market's resolve deadline.
+ */
+export function disputeParts(p: DisputeInput): TxPart[] {
+  const { assertion: a, market, stake } = p;
   if (a.datum.status.kind !== "Pending") throw new Error("Only a pending assertion can be disputed");
   if (market.datum.outcome !== null) throw new Error("The market is resolved");
   if (p.validUntil > a.datum.livenessEnd) throw new Error("The liveness window has ended");
-  const next: AssertionDatum = {
-    ...a.datum,
-    status: { kind: "Disputed", disputer: p.disputer, disputedAt: p.validUntil, court: null },
-  };
-  return preferReferenceScripts(deployment, [
-    spendAssertion(deployment, a, (outputIndex) => ({ kind: "Dispute", outputIndex })),
-    outputAtLeast(assertionParams(deployment, a, next), a.held + a.datum.bond, p.coinsPerUtxoSize ?? DEFAULT_COINS_PER_UTXO_SIZE),
-    referenceInput({ utxo: market.utxo, label: "market" }),
-    validity(p.validFrom === undefined ? { until: p.validUntil } : { from: p.validFrom, until: p.validUntil }),
-  ]);
-}
-
-/**
- * Take a dispute to court: open a DAO poll whose options are the three court
- * rulings from `stake` (a position holding at least the `create` threshold)
- * and bind it to the assertion, in one transaction with exactly one
- * assertion. `validUntil` (a slot start) becomes the poll's start time.
- */
-export function bindCourtParts(p: {
-  deployment: Deployment;
-  assertion: AssertionRef;
-  market: MarketRef;
-  stake: StakeRef;
-  dao: DaoConfig & { utxo: UTxO };
-  validFrom: number;
-  validUntil: number;
-  coinsPerUtxoSize?: number;
-}): TxPart[] {
-  const { deployment, assertion: a, market, stake } = p;
-  const status = a.datum.status;
-  if (status.kind !== "Disputed" || status.court !== null) throw new Error("Only a disputed, unbound assertion goes to court");
-  if (p.validUntil < status.disputedAt) throw new Error("The poll cannot start before the dispute");
   if (stake.stake < p.dao.thresholds.create) throw new Error("The stake position holds less than the create threshold");
   if (p.validUntil + pollLength(p.dao.timings) + market.datum.liveness > market.datum.resolveDeadline) {
     throw new Error("Too late for a court: its poll would end too close to the market's resolve deadline");
   }
+  return composeDisputeParts(p);
+}
+
+/**
+ * The dispute transaction exactly as `disputeParts` composes it, without its
+ * client-side checks: for tools and tests that must put a transaction before
+ * the validators whatever it holds.
+ */
+export function composeDisputeParts(p: DisputeInput): TxPart[] {
+  const { deployment, assertion: a, market, stake } = p;
   const s = resolutionScripts(deployment);
   const effects = courtEffects(deployment);
   const poll = pollNameFor(stake);
-  const next: AssertionDatum = { ...a.datum, status: { ...status, court: poll } };
+  const next: AssertionDatum = {
+    ...a.datum,
+    status: { kind: "Disputed", disputer: p.disputer, disputedAt: p.validUntil, court: poll },
+  };
   const parts: PartEntry[] = [
     createProposalParts({
       proposalScript: { code: s.proposal.code, version: LANGUAGE_VERSION },
@@ -264,8 +280,10 @@ export function bindCourtParts(p: {
       validUntil: p.validUntil,
       networkId: deployment.networkId,
     }),
-    spendAssertion(deployment, a, (outputIndex) => ({ kind: "BindCourt", proposal: poll, outputIndex })),
-    outputAtLeast(assertionParams(deployment, a, next), a.held, p.coinsPerUtxoSize ?? DEFAULT_COINS_PER_UTXO_SIZE),
+    // The seat acts only under the resolver's withdraw-0.
+    isSeat(deployment, stake) && resolverWithdrawalPart(deployment),
+    spendAssertion(deployment, a, (outputIndex) => ({ kind: "Dispute", proposal: poll, outputIndex })),
+    outputAtLeast(assertionParams(deployment, a, next), a.held + a.datum.bond, p.coinsPerUtxoSize ?? DEFAULT_COINS_PER_UTXO_SIZE),
     referenceInput({ utxo: market.utxo, label: "market" }),
   ];
   return preferReferenceScripts(deployment, parts);
@@ -337,8 +355,8 @@ export function receiptRuling(deployment: Deployment, receipt: UTxO, poll: strin
 
 /**
  * Apply the court's ruling to a disputed assertion: the receipt (read as a
- * reference input) resolves the market, and the side the ruling agrees with
- * takes both bonds.
+ * reference input) resolves the market; the side the ruling agrees with takes
+ * both bonds but half of one, which goes to the market's treasury.
  */
 export function ruleParts(p: {
   deployment: Deployment;
@@ -351,24 +369,26 @@ export function ruleParts(p: {
 }): TxPart[] {
   const a = p.assertion;
   const status = a.datum.status;
-  if (status.kind !== "Disputed" || status.court === null) throw new Error("The assertion has no court");
+  if (status.kind !== "Disputed") throw new Error("An undisputed assertion has no court");
   const ruling = receiptRuling(p.deployment, p.receipt, status.court);
   if (ruling === null) throw new Error("This is not the receipt of the assertion's poll");
   return preferReferenceScripts(p.deployment, [
     spendAssertion(p.deployment, a, { kind: "Rule" }),
     conclude({ ...p, outcome: ruling }),
     referenceInput({ utxo: p.receipt, label: "receipt" }),
-    payout(a, bondWinner(a.datum, ruling), a.held),
+    decidedPayouts(a, ruling, p.market.datum.treasury, p.coinsPerUtxoSize),
   ]);
 }
 
 /**
  * Close an assertion that will not conclude a resolution: once its market is
  * settled some other way, or after the resolve deadline with the market still
- * open. Bonds go where the resolver's rules send them: the side the outcome
- * (or the court's late ruling) agrees with; an undisputed claim the outcome
- * contradicts forfeits to the market's treasury; a court that never ruled
- * hands each side its own bond back.
+ * open. Bonds go where the resolver's rules send them: an undisputed claim
+ * goes home, unless the outcome contradicts it (then it forfeits to the
+ * market's treasury); a dispute the outcome (or the court's late ruling, shown
+ * by its receipt) decides pays its winner both bonds but half of one, which
+ * goes to the treasury; without a receipt, each side of a dispute takes its
+ * own bond back, but only after the market's claim deadline.
  */
 export function withdrawAssertionParts(p: {
   deployment: Deployment;
@@ -377,6 +397,7 @@ export function withdrawAssertionParts(p: {
   /** The court receipt of the assertion's poll, when one exists. */
   receipt?: UTxO | null;
   now: number;
+  coinsPerUtxoSize?: number;
 }): TxPart[] {
   const { deployment, assertion: a, market } = p;
   const { datum } = a;
@@ -394,8 +415,10 @@ export function withdrawAssertionParts(p: {
           datum: { type: "inline", data: treasuryTagToData({ kind: "ForfeitOf", assertion: a.id }) },
         }),
       );
+    } else if (datum.status.kind === "Pending") {
+      payouts.push(payout(a, datum.proposer, a.held));
     } else {
-      payouts.push(payout(a, bondWinner(datum, outcome), a.held));
+      payouts.push(decidedPayouts(a, outcome, market.datum.treasury, p.coinsPerUtxoSize));
     }
   } else {
     if (p.now <= market.datum.resolveDeadline) {
@@ -403,18 +426,24 @@ export function withdrawAssertionParts(p: {
     }
     window = validity({ from: p.now });
     const status = datum.status;
-    if (status.kind === "Pending" || status.court === null) {
+    if (status.kind === "Pending") {
       payouts.push(payout(a, datum.proposer, a.held));
     } else {
       const ruling = p.receipt ? receiptRuling(deployment, p.receipt, status.court) : null;
       if (ruling !== null) {
         receiptPart = referenceInput({ utxo: p.receipt!, label: "receipt" });
-        payouts.push(payout(a, bondWinner(datum, ruling), a.held));
-      } else if (status.disputer === datum.proposer) {
-        payouts.push(payout(a, status.disputer, a.held));
+        payouts.push(decidedPayouts(a, ruling, market.datum.treasury, p.coinsPerUtxoSize));
       } else {
-        payouts.push(payout(a, status.disputer, datum.bond, "payout-disputer"));
-        payouts.push(payout(a, datum.proposer, a.held - datum.bond, "payout-proposer"));
+        // Receipts are permanent: without one, the split waits for the claim deadline.
+        if (p.now <= market.datum.claimDeadline) {
+          throw new Error("Without the court's receipt, the bonds split only after the claim deadline");
+        }
+        if (status.disputer === datum.proposer) {
+          payouts.push(payout(a, status.disputer, a.held));
+        } else {
+          payouts.push(payout(a, status.disputer, datum.bond, "payout-disputer"));
+          payouts.push(payout(a, datum.proposer, a.held - datum.bond, "payout-proposer"));
+        }
       }
     }
   }
@@ -482,7 +511,6 @@ export async function receiptFor(
 /** Where an assertion's court stands. */
 export type CourtStatus =
   | { stage: "undisputed" }
-  | { stage: "unbound" }
   | { stage: "draft" | "voting" | "tally"; poll: PollRef; phases: ReturnType<typeof pollPhases> }
   | { stage: "ruled"; ruling: Outcome; receipt: UTxO }
   | { stage: "closed-without-ruling"; poll: string };
@@ -491,7 +519,6 @@ export type CourtStatus =
 export async function courtStatus(fetcher: IFetcher, deployment: Deployment, assertion: AssertionRef): Promise<CourtStatus> {
   const status = assertion.datum.status;
   if (status.kind === "Pending") return { stage: "undisputed" };
-  if (status.court === null) return { stage: "unbound" };
   const receipt = await receiptFor(fetcher, deployment, status.court);
   if (receipt) return { stage: "ruled", ruling: receipt.ruling, receipt: receipt.utxo };
   const poll = await getPoll(fetcher, deployment, status.court);

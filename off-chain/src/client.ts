@@ -21,27 +21,33 @@ import {
   demoCourtToken,
   endVotingParts,
   fetchDaoSettings,
+  findSeat,
   getPoll,
   launchDaoSettingsParts,
   listVotes,
   mintCourtTokenParts,
+  openSeatParts,
+  pollLength,
   planResolution,
   type PollRef,
   pollNameFor,
   pollWinner,
   publishResolutionScriptsParts,
   registerResolutionScriptsParts,
+  seatDepositParts,
+  seatSeedParts,
+  seatSeeds,
   stakeParts,
   stakePositions,
   type StakeRef,
   tallyPollParts,
   votePollParts,
   withResolutionReferences,
+  withSeat,
 } from "./dao.js";
 import {
   type AssertionRef,
   assertParts,
-  bindCourtParts,
   type CourtStatus,
   courtStatus,
   disputeParts,
@@ -109,7 +115,7 @@ export type MoietyInput = {
   ttlMs?: number;
   /**
    * Validity window of transactions whose upper bound is written on chain as
-   * a time (assert, dispute, bind-court): the liveness and the poll count from
+   * a time (assert, dispute): the liveness and the poll count from
    * it, so it is kept short. Default 90 s.
    */
   stampTtlMs?: number;
@@ -199,7 +205,20 @@ export async function buildCourtLaunch(
   p: BuildInput & { deployment: Deployment; config: DaoConfig; applyDelay?: number; tokenMintableUntil: number },
 ): Promise<{ built: BuiltTx; deployment: Deployment }> {
   const builder = new TxBuilder({ network: p.network, provider: p.provider });
-  const [{ address, utxos }, chain] = await Promise.all([payerUtxos(builder, p.wallet), builder.chain()]);
+  const [{ address, utxos }, chain, settings] = await Promise.all([
+    payerUtxos(builder, p.wallet),
+    builder.chain(),
+    fetchSettings(p.provider, p.deployment.settings, p.deployment.networkId),
+  ]);
+  // A dispute stays possible for a claim's whole liveness only if its poll
+  // and a liveness to apply the ruling fit in the market's court window.
+  const needed = pollLength(p.config.timings) + settings.params.liveness;
+  if (settings.params.courtWindow < needed) {
+    throw new Error(
+      `Moiety's court_window (${settings.params.courtWindow} ms) is shorter than a poll plus a liveness (${needed} ms): ` +
+        "raise it or shorten the DAO phases",
+    );
+  }
   const key = paymentKeyHash(address);
   const seed = pickSeed(utxos);
   const lockSlot = builder.slotAt(p.tokenMintableUntil);
@@ -246,6 +265,32 @@ export async function buildResolutionRegistration(
   const builder = new TxBuilder({ network: p.network, provider: p.provider });
   const built = await builder.build(registerResolutionScriptsParts(p.deployment), { payer: p.wallet });
   return { built, deployment: withCourtTx(p.deployment, built.txHash) };
+}
+
+/**
+ * Build the transaction seeding a court seat: a plain ada UTxO at the
+ * resolver's address, which only `buildSeatOpening` can spend.
+ */
+export async function buildSeatSeed(p: BuildInput & { deployment: Deployment; lovelace?: bigint }): Promise<BuiltTx> {
+  const builder = new TxBuilder({ network: p.network, provider: p.provider });
+  return builder.build(seatSeedParts(p.deployment, p.lovelace), { payer: p.wallet });
+}
+
+/**
+ * Build the transaction opening the court seat from a seed (default: any
+ * plain ada UTxO at the resolver's address) with `amount` of the wallet's
+ * court tokens. Returns it with the deployment recording the seat, to persist
+ * once it is on chain.
+ */
+export async function buildSeatOpening(
+  p: BuildInput & { deployment: Deployment; amount: bigint; seed?: UTxO },
+): Promise<{ built: BuiltTx; deployment: Deployment }> {
+  if (p.deployment.dao?.seat) throw new Error("This deployment already has a court seat");
+  const seed = p.seed ?? (await seatSeeds(p.provider, p.deployment))[0];
+  if (!seed) throw new Error("No seat seed at the resolver's address: build one with buildSeatSeed first");
+  const builder = new TxBuilder({ network: p.network, provider: p.provider });
+  const built = await builder.build(openSeatParts({ deployment: p.deployment, seed, amount: p.amount }), { payer: p.wallet });
+  return { built, deployment: withCourtTx(withSeat(p.deployment, seed, built), built.txHash) };
 }
 
 /** Build the transaction minting demo court tokens to `recipients` (the wallet must be the token's admin). */
@@ -450,7 +495,8 @@ export class Moiety {
     kind: OrderKind;
     price: bigint;
     quantity: bigint;
-    expires: number;
+    /** POSIX ms; default the market's close (see placeOrderParts). */
+    expires?: number;
     owner?: Credential;
   }): Promise<BuiltTx> {
     const [ref, owner, cpus] = await Promise.all([
@@ -609,52 +655,53 @@ export class Moiety {
     return { built: await this.build(parts), assertionId: marketIdFromSeed(seed.input) };
   }
 
-  /** Dispute a pending assertion, adding the market's bond. */
-  async dispute(ref: OutRef): Promise<BuiltTx> {
-    const a = await this.assertion(ref);
-    const [market, now, address, cpus] = await Promise.all([
-      this.market(a.datum.market),
-      this.now(),
-      this.address(),
-      this.coinsPerUtxoSize(),
-    ]);
-    const validUntil = this.slotStart(Math.min(now + this.stampTtlMs, a.datum.livenessEnd));
-    return this.build(
-      disputeParts({ deployment: this.deployment, assertion: a, market, disputer: address, validFrom: now, validUntil, coinsPerUtxoSize: cpus }),
-    );
+  /** The protocol's court seat (its current UTxO), or null if this deployment has none yet. */
+  seat(): Promise<StakeRef | null> {
+    return findSeat(this.provider, this.deployment);
   }
 
   /**
-   * Take a disputed assertion to court, opening its poll from one of the
-   * wallet's stake positions (default: the smallest that meets the create
+   * Dispute a pending assertion: add the market's bond and open its court (a
+   * DAO poll) in the same transaction. The poll is opened from the protocol's
+   * court seat by default; pass `{ own: true }` (or a position) to open it from
+   * the wallet's own stake (the smallest position meeting the create
    * threshold; a position that opens a poll cannot vote on it).
    */
-  async bindCourt(ref: OutRef, stake?: StakeRef): Promise<{ built: BuiltTx; poll: string }> {
+  async dispute(ref: OutRef, opts: { own?: boolean; stake?: StakeRef } = {}): Promise<{ built: BuiltTx; poll: string }> {
     const a = await this.assertion(ref);
-    const [market, now, dao, positions, cpus] = await Promise.all([
+    const [market, now, address, dao, cpus] = await Promise.all([
       this.market(a.datum.market),
       this.now(),
+      this.address(),
       this.daoSettings(),
-      stake ? Promise.resolve([stake]) : this.stakePositions(),
       this.coinsPerUtxoSize(),
     ]);
-    const position = [...positions]
-      .sort((x, y) => (x.stake > y.stake ? 1 : -1))
-      .find((p) => p.stake >= dao.thresholds.create);
-    if (!position) throw new Error("No stake position of the wallet meets the create threshold: stake court tokens first");
+    let stake = opts.stake ?? null;
+    if (!stake && !opts.own) {
+      stake = await this.seat();
+      if (!stake) throw new Error("This deployment has no court seat: dispute with { own: true } (stake court tokens first)");
+    }
+    if (!stake) {
+      const positions = await this.stakePositions();
+      stake =
+        [...positions].sort((x, y) => (x.stake > y.stake ? 1 : -1)).find((p) => p.stake >= dao.thresholds.create) ?? null;
+      if (!stake) throw new Error("No stake position of the wallet meets the create threshold: stake court tokens first");
+    }
+    const validUntil = this.slotStart(Math.min(now + this.stampTtlMs, a.datum.livenessEnd));
     const built = await this.build(
-      bindCourtParts({
+      disputeParts({
         deployment: this.deployment,
         assertion: a,
         market,
-        stake: position,
+        disputer: address,
+        stake,
         dao,
         validFrom: now,
-        validUntil: this.slotStart(now + this.stampTtlMs),
+        validUntil,
         coinsPerUtxoSize: cpus,
       }),
     );
-    return { built, poll: pollNameFor(position) };
+    return { built, poll: pollNameFor(stake) };
   }
 
   /** Open a DAO stake position with `amount` court tokens. */
@@ -718,10 +765,20 @@ export class Moiety {
     );
   }
 
+  /**
+   * Deposit `amount` more court tokens into the seat (possibly none): it also
+   * prunes expired locks, and is allowed once the seat holds SEAT_PRUNE_THRESHOLD locks.
+   */
+  async depositToSeat(amount: bigint): Promise<BuiltTx> {
+    const [seat, now] = await Promise.all([this.seat(), this.now()]);
+    if (!seat) throw new Error("This deployment has no court seat");
+    return this.build(seatDepositParts({ deployment: this.deployment, seat, amount, validFrom: now }));
+  }
+
   /** Apply the court's ruling to a disputed assertion (resolves the market). */
   async rule(ref: OutRef): Promise<{ built: BuiltTx; ruling: Outcome }> {
     const a = await this.assertion(ref);
-    if (a.datum.status.kind !== "Disputed" || a.datum.status.court === null) throw new Error("The assertion has no court");
+    if (a.datum.status.kind !== "Disputed") throw new Error("An undisputed assertion has no court");
     const [market, now, cpus, receipt] = await Promise.all([
       this.market(a.datum.market),
       this.now(),
@@ -747,13 +804,21 @@ export class Moiety {
   async withdrawAssertion(ref: OutRef): Promise<BuiltTx> {
     const a = await this.assertion(ref);
     const status = a.datum.status;
-    const [market, now, receipt] = await Promise.all([
+    const [market, now, cpus, receipt] = await Promise.all([
       this.market(a.datum.market),
       this.now(),
-      status.kind === "Disputed" && status.court !== null ? this.receiptFor(status.court) : Promise.resolve(null),
+      this.coinsPerUtxoSize(),
+      status.kind === "Disputed" ? this.receiptFor(status.court) : Promise.resolve(null),
     ]);
     return this.build(
-      withdrawAssertionParts({ deployment: this.deployment, assertion: a, market, receipt: receipt?.utxo ?? null, now }),
+      withdrawAssertionParts({
+        deployment: this.deployment,
+        assertion: a,
+        market,
+        receipt: receipt?.utxo ?? null,
+        now,
+        coinsPerUtxoSize: cpus,
+      }),
     );
   }
 }

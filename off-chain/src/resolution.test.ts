@@ -1,5 +1,6 @@
 import {
   deserializeDatum,
+  mConStr0,
   type OutputPart,
   type PartEntry,
   serializeData,
@@ -44,21 +45,25 @@ import {
   decodeVoteDatum,
   demoCourtToken,
   lockForCreate,
+  openSeatParts,
   planResolution,
   pollWinner,
   preferReferenceScripts,
   publishResolutionScriptsParts,
   resolutionScripts,
+  SEAT_PRUNE_THRESHOLD,
+  seatDepositParts,
+  seatSeedParts,
   type StakeRef,
   votePollParts,
   withResolutionReferences,
+  withSeat,
 } from "./dao.js";
 import { type Deployment, planDeployment } from "./deployment.js";
 import { marketIdFromSeed, type MarketRef } from "./market.js";
 import {
   type AssertionRef,
   assertParts,
-  bindCourtParts,
   disputeParts,
   finalizeParts,
   ruleParts,
@@ -140,7 +145,19 @@ function assertion(d: Deployment, datum: Partial<AssertionDatum> = {}, held = BO
   return { id, utxo: u, ref: { txHash: TX("a1"), outputIndex: 0 }, datum: full, held };
 }
 
-const disputed = (court: string | null = null): AssertionDatum["status"] => ({ kind: "Disputed", disputer: BOB, disputedAt: T0 + 20_000, court });
+const disputed = (court = "cc".repeat(32)): AssertionDatum["status"] => ({ kind: "Disputed", disputer: BOB, disputedAt: T0 + 20_000, court });
+
+/** A stake position: the court seat (owned by the resolver) or a key's own. */
+function stakeAt(d: Deployment, owner: "seat" | "key", stake = 100n, locks: StakeRef["datum"]["locks"] = []): StakeRef {
+  const datum: StakeRef["datum"] = {
+    owner: owner === "seat" ? { kind: "script", hash: d.resolver!.hash } : { kind: "key", hash: KEY },
+    delegatee: null,
+    locks,
+  };
+  const name = "dd".repeat(32);
+  const value = { lovelace: 10_000_000n, [d.dao!.stake.hash + name]: 1n, [d.dao!.token.policy + d.dao!.token.name]: stake };
+  return { name, stake, datum, utxo: utxo("5b", 1, d.dao!.stake.address, value, serializeData(stakePositionDatumToData(datum), "Mesh")) };
+}
 
 // ---- part inspection
 const parts = (e: PartEntry[]) => flattenParts(e);
@@ -174,8 +191,7 @@ const trip = (data: Parameters<typeof serializeData>[0]) => deserializeDatum<Plu
 describe.runIf(bundled)("resolver codec against the blueprint", () => {
   it.each<[string, AssertionDatum["status"]]>([
     ["pending", { kind: "Pending" }],
-    ["disputed, unbound", disputed(null)],
-    ["disputed, bound", disputed("cc".repeat(32))],
+    ["disputed", disputed("cc".repeat(32))],
   ])("AssertionDatum (%s) conforms and round-trips", (_, status) => {
     const datum: AssertionDatum = { market: "11".repeat(28), outcome: "NoWins", proposer: ALICE, bond: BOND, assertedAt: T0, livenessEnd: T0 + 1, status };
     const json = trip(assertionDatumToData(datum));
@@ -190,8 +206,8 @@ describe.runIf(bundled)("resolver codec against the blueprint", () => {
       expect(decodeResolverMint(trip(resolverMintToData(r)))).toEqual(r);
     }
     const spends = [
-      { kind: "Dispute" as const, outputIndex: 2 },
-      { kind: "BindCourt" as const, proposal: "cc".repeat(32), outputIndex: 0 },
+      { kind: "Dispute" as const, proposal: "cc".repeat(32), outputIndex: 2 },
+      { kind: "OpenSeat" as const },
       { kind: "Finalize" as const },
       { kind: "Rule" as const },
       { kind: "Withdraw" as const },
@@ -356,45 +372,104 @@ describe.runIf(bundled)("resolver parts", () => {
     expect(() => assertParts({ deployment: d, market: market(d, { resolver: { kind: "key", hash: KEY } }), seed, outcome: "NoWins", proposer: ALICE, validFrom: T0, validUntil: T0 + 1 })).toThrow(/optimistic/);
   });
 
-  it("disputes within liveness, adding the bond and stamping the dispute", () => {
-    const a = assertion(d);
-    const p = disputeParts({ deployment: d, assertion: a, market: m, disputer: BOB, validUntil: T0 + 25_000 });
-    const next = out(p, "assertion");
-    expect(valueOf(next).lovelace).toBe(2n * BOND);
-    expect(decodeAssertionDatum(datumHex(next), 0)).toEqual({ ...a.datum, status: { kind: "Disputed", disputer: BOB, disputedAt: T0 + 25_000, court: null } });
-    expect(decodeAssertionSpend(redeemer(labelled(p, "assertion-in"), { assertion: 0 }))).toEqual({ kind: "Dispute", outputIndex: 0 });
-    expect(validityOf(p)?.until).toBe(T0 + 25_000);
-    expect(() => disputeParts({ deployment: d, assertion: a, market: m, disputer: BOB, validUntil: T0 + 30_001 })).toThrow(/liveness/);
-    expect(() => disputeParts({ deployment: d, assertion: assertion(d, { status: disputed() }), market: m, disputer: BOB, validUntil: T0 })).toThrow(/pending/);
+  describe("disputes open the court in the same transaction", () => {
+    const dao = { ...CONFIG, utxo: utxo("5e", 0, d.dao!.settings.address, { lovelace: 2_000_000n }) };
+    const poll = nftNameFromRef({ txHash: TX("5b"), outputIndex: 1 });
+    const dispute = (over: Partial<Parameters<typeof disputeParts>[0]> = {}) =>
+      disputeParts({ deployment: d, assertion: assertion(d), market: m, disputer: BOB, stake: stakeAt(d, "seat"), dao, validFrom: T0 + 21_000, validUntil: T0 + 25_000, ...over });
+
+    it("from the court seat: matches the bond, binds the poll it opens, under the resolver's withdraw-0", () => {
+      const a = assertion(d);
+      const seat = stakeAt(d, "seat");
+      const p = dispute();
+      const next = out(p, "assertion");
+      expect(valueOf(next).lovelace).toBe(2n * BOND);
+      expect(decodeAssertionDatum(datumHex(next), 0)).toEqual({ ...a.datum, status: { kind: "Disputed", disputer: BOB, disputedAt: T0 + 25_000, court: poll } });
+      expect(decodeAssertionSpend(redeemer(labelled(p, "assertion-in"), { assertion: 2 }))).toEqual({ kind: "Dispute", proposal: poll, outputIndex: 2 });
+      // The poll: named after the seat's input, the three rulings in order, starting at the dispute.
+      expect(mints(p).find((x) => x.policyId === d.dao!.proposal.hash)!.assets).toEqual({ [poll]: "1" });
+      const proposal = outputs(p).find((o) => o.output.address === d.dao!.proposal.address)!;
+      expect(decodeProposalDatum(datumHex(proposal))).toMatchObject({
+        startTime: T0 + 25_000,
+        status: { kind: "Draft", cosigningStake: 100n },
+        results: [d.court!.yesWins.hash, d.court!.noWins.hash, d.court!.invalid.hash],
+      });
+      const seatOut = outputs(p).find((o) => o.output.address === d.dao!.stake.address)!;
+      expect(decodeStakePositionDatum(datumHex(seatOut))).toEqual(lockForCreate(seat, poll, T0 + 45_000));
+      // The seat acts only under the resolver's withdraw-0.
+      expect(withdrawals(p).map((w) => w.label)).toEqual(["resolver"]);
+      expect(refInputs(p)).toContain("market");
+      expect(validityOf(p)).toMatchObject({ from: T0 + 21_000, until: T0 + 25_000 });
+    });
+
+    it("from the disputer's own position: the same transaction, without the resolver", () => {
+      const p = dispute({ stake: stakeAt(d, "key") });
+      expect(decodeAssertionDatum(datumHex(out(p, "assertion")), 0).status).toMatchObject({ kind: "Disputed", court: poll });
+      expect(withdrawals(p)).toHaveLength(0);
+    });
+
+    it("refuses a late, repeated, understaked or courtless dispute", () => {
+      expect(() => dispute({ validUntil: T0 + 30_001 })).toThrow(/liveness/);
+      expect(() => dispute({ assertion: assertion(d, { status: disputed() }) })).toThrow(/pending/);
+      expect(() => dispute({ stake: stakeAt(d, "seat", 99n) })).toThrow(/create threshold/);
+      // The poll and a liveness must end before the resolve deadline (200 s; a poll is 60 s, liveness 20 s).
+      const lateLiveness = assertion(d, { livenessEnd: T0 + 150_000 });
+      expect(() => dispute({ assertion: lateLiveness, validUntil: T0 + 120_001 })).toThrow(/Too late/);
+      expect(() => dispute({ assertion: lateLiveness, validUntil: T0 + 120_000 })).not.toThrow();
+      expect(() => dispute({ market: market(d, { outcome: "YesWins" }) })).toThrow(/resolved/);
+    });
   });
 
-  it("binds a dispute to a poll opened in the same transaction, with the three rulings in order", () => {
-    const a = assertion(d, { status: disputed() }, 2n * BOND);
-    const stake: StakeRef = {
-      name: "dd".repeat(32),
-      stake: 100n,
-      utxo: utxo("5b", 1, d.dao!.stake.address, { lovelace: 5_000_000n }, serializeData(stakePositionDatumToData({ owner: { kind: "key", hash: KEY }, delegatee: null, locks: [] }), "Mesh")),
-      datum: { owner: { kind: "key", hash: KEY }, delegatee: null, locks: [] },
-    };
-    const dao = { ...CONFIG, utxo: utxo("5e", 0, d.dao!.settings.address, { lovelace: 2_000_000n }) };
-    const p = bindCourtParts({ deployment: d, assertion: a, market: m, stake, dao, validFrom: T0 + 21_000, validUntil: T0 + 30_000 });
-    const poll = nftNameFromRef({ txHash: TX("5b"), outputIndex: 1 });
-    const minted = mints(p).find((x) => x.policyId === d.dao!.proposal.hash)!;
-    expect(minted.assets).toEqual({ [poll]: "1" });
-    const proposal = outputs(p).find((o) => o.output.address === d.dao!.proposal.address)!;
-    expect(decodeProposalDatum(datumHex(proposal))).toMatchObject({
-      startTime: T0 + 30_000,
-      status: { kind: "Draft", cosigningStake: 100n },
-      results: [d.court!.yesWins.hash, d.court!.noWins.hash, d.court!.invalid.hash],
+  describe("the court seat", () => {
+    it("is seeded by a plain ada UTxO at the resolver's address", () => {
+      const [seed] = seatSeedParts(d) as OutputPart[];
+      expect(seed!.output.address).toBe(d.resolver!.address);
+      expect(valueOf(seed!)).toEqual({ lovelace: 2_000_000n });
+      expect(seed!.output.plutus_data ?? null).toBeNull();
     });
-    expect(decodeAssertionDatum(datumHex(out(p, "assertion")), 0).status).toEqual({ ...disputed(), court: poll });
-    expect(valueOf(out(p, "assertion")).lovelace).toBe(2n * BOND);
-    const stakeOut = outputs(p).find((o) => o.output.address === d.dao!.stake.address)!;
-    expect(decodeStakePositionDatum(datumHex(stakeOut)).locks).toEqual(lockForCreate(stake, poll, T0 + 50_000).locks);
-    expect(refInputs(p)).toContain("market");
-    // The poll and a liveness must end before the resolve deadline.
-    expect(() => bindCourtParts({ deployment: d, assertion: a, market: m, stake, dao, validFrom: T0, validUntil: T0 + 120_001 })).toThrow(/Too late/);
-    expect(() => bindCourtParts({ deployment: d, assertion: assertion(d), market: m, stake, dao, validFrom: T0, validUntil: T0 + 30_000 })).toThrow(/disputed/);
+
+    it("opens from its seed with OpenSeat: owned by the resolver, named after the seed", () => {
+      const seed = utxo("5c", 1, d.resolver!.address, { lovelace: 2_000_000n });
+      const p = openSeatParts({ deployment: d, seed, amount: 1_000n });
+      expect(decodeAssertionSpend(redeemer(labelled(p, "seat-seed")))).toEqual({ kind: "OpenSeat" });
+      const name = nftNameFromRef(seed.input);
+      const nft = mints(p).find((x) => x.policyId === d.dao!.stake.hash)!;
+      expect(nft.assets).toEqual({ [name]: "1" });
+      // CreatePosition { owner_utxo: the seed's out ref, out_idx }.
+      const createPosition: unknown = { constructor: 0n, fields: [{ constructor: 0n, fields: [{ bytes: TX("5c") }, { int: 1n }] }, { int: 3n }] };
+      expect(redeemer(nft, { seat: 3 })).toEqual(createPosition);
+      const seat = out(p, "seat");
+      expect(seat.output.address).toBe(d.dao!.stake.address);
+      expect(valueOf(seat)).toEqual({ lovelace: 15_000_000n, [d.dao!.stake.hash + name]: 1n, [d.dao!.token.policy + d.dao!.token.name]: 1_000n });
+      expect(decodeStakePositionDatum(datumHex(seat))).toEqual({ owner: { kind: "script", hash: d.resolver!.hash }, delegatee: null, locks: [] });
+      expect(withdrawals(p)).toHaveLength(0);
+      // Only a plain ada UTxO at the resolver's address seeds a seat.
+      for (const bad of [
+        utxo("5c", 0, ALICE, { lovelace: 5_000_000n }),
+        utxo("5c", 0, d.resolver!.address, { lovelace: 5_000_000n, [KEY + "00"]: 1n }),
+        utxo("5c", 0, d.resolver!.address, { lovelace: 5_000_000n }, serializeData(mConStr0([]), "Mesh")),
+        assertion(d).utxo,
+      ]) {
+        expect(() => openSeatParts({ deployment: d, seed: bad, amount: 1n })).toThrow(/plain ada/);
+      }
+      const recorded = withSeat(d, seed, { outputs: [{ label: "seat", txHash: TX("f0"), outputIndex: 2 }] });
+      expect(recorded.dao!.seat).toEqual({ name, createdAt: { txHash: TX("f0"), outputIndex: 2 } });
+    });
+
+    it("takes deposits that prune its expired locks once it holds 16, under the resolver's withdraw-0", () => {
+      const lock = (i: number, unlockTime: number) => ({ proposalId: i.toString(16).padStart(64, "0"), unlockTime, stake: 1_000n });
+      const locks = [lock(1, T0 - 1), ...Array.from({ length: SEAT_PRUNE_THRESHOLD - 1 }, (_, i) => lock(i + 2, T0 + 5_000))];
+      const seat = stakeAt(d, "seat", 1_000n, locks);
+      const p = seatDepositParts({ deployment: d, seat, amount: 500n, validFrom: T0 });
+      const next = out(p, "seat");
+      expect(valueOf(next)[d.dao!.token.policy + d.dao!.token.name]).toBe(1_500n);
+      expect(decodeStakePositionDatum(datumHex(next)).locks).toEqual(locks.slice(1));
+      expect(redeemer(labelled(p, "seat-in"))).toEqual({ constructor: 0n, fields: [] });
+      expect(withdrawals(p).map((w) => w.label)).toEqual(["resolver"]);
+      expect(validityOf(p)?.from).toBe(T0);
+      // Fewer locks: nobody may churn the seat's UTxO.
+      expect(() => seatDepositParts({ deployment: d, seat: stakeAt(d, "seat", 1_000n, locks.slice(1)), amount: 0n, validFrom: T0 })).toThrow(/16 locks/);
+    });
   });
 
   it("finalizes after liveness: burn, resolve, resolver withdraw-0, bond back under the assertion's tag", () => {
@@ -412,7 +487,7 @@ describe.runIf(bundled)("resolver parts", () => {
     expect(() => finalizeParts({ deployment: d, assertion: a, market: m, validFrom: T0 + 30_000, validUntil: T0 + 100_000 })).toThrow(/liveness/);
   });
 
-  it("rules from the court's receipt: the ruling resolves the market and its side takes both bonds", () => {
+  it("rules from the court's receipt: the ruling resolves the market; its side takes both bonds but half of one, the treasury that half", () => {
     const poll = "cc".repeat(32);
     const a = assertion(d, { status: disputed(poll) }, 2n * BOND);
     const noWins = courtFor(d, "NoWins");
@@ -422,10 +497,21 @@ describe.runIf(bundled)("resolver parts", () => {
     expect(decodeMarketDatum(datumHex(out(p, "market")), 0).outcome).toBe("NoWins");
     expect(refInputs(p)).toEqual(["receipt"]);
     expect(out(p, "payout").output.address).toBe(BOB);
-    expect(valueOf(out(p, "payout")).lovelace).toBe(2n * BOND);
+    expect(valueOf(out(p, "payout")).lovelace).toBe(2n * BOND - BOND / 2n);
+    expect(datumHex(out(p, "payout"))).toBe(serializeData({ alternative: 0, fields: [TX("a1"), 0] }, "Mesh"));
+    const forfeit = out(p, "forfeit");
+    expect(forfeit.output.address).toBe(TREASURY);
+    expect(valueOf(forfeit).lovelace).toBe(BOND / 2n);
+    expect(decodeTreasuryTag(datumHex(forfeit))).toEqual({ kind: "ForfeitOf", assertion: a.id });
     const yes = courtFor(d, "YesWins");
     const proposerWins = ruleParts({ deployment: d, assertion: a, market: m, receipt: utxo("e2", 0, yes.address, { lovelace: 1_500_000n, [yes.hash + poll]: 1n }), validFrom: T0, validUntil: T0 + 1 });
     expect(out(proposerWins, "payout").output.address).toBe(ALICE);
+    expect(out(proposerWins, "forfeit").output.address).toBe(TREASURY);
+    // Half of a bond below the minimum UTxO is topped up by the payer, never taken from the winner.
+    const small = assertion(d, { status: disputed(poll), bond: 1_000_000n }, 2_000_000n);
+    const tiny = ruleParts({ deployment: d, assertion: small, market: market(d, { bond: 1_000_000n }), receipt, validFrom: T0, validUntil: T0 + 1 });
+    expect(valueOf(out(tiny, "payout")).lovelace).toBe(1_500_000n);
+    expect(valueOf(out(tiny, "forfeit")).lovelace).toBeGreaterThan(500_000n);
     const other = utxo("e3", 0, noWins.address, { lovelace: 1_500_000n, [noWins.hash + "dd".repeat(32)]: 1n });
     expect(() => ruleParts({ deployment: d, assertion: a, market: m, receipt: other, validFrom: T0, validUntil: T0 + 1 })).toThrow(/receipt/);
   });
@@ -447,10 +533,13 @@ describe.runIf(bundled)("resolver parts", () => {
       expect(validityOf(p)).toBeUndefined();
     });
 
-    it("market settled: a disputed claim pays the side the outcome agrees with", () => {
+    it("market settled: a disputed claim pays the side the outcome agrees with, half a bond to the treasury", () => {
       const a = assertion(d, { status: disputed("cc".repeat(32)) }, 2n * BOND);
-      expect(payees(withdrawAssertionParts({ deployment: d, assertion: a, market: resolved("NoWins"), now: T0 }))).toEqual([[BOB, 2n * BOND]]);
-      expect(payees(withdrawAssertionParts({ deployment: d, assertion: a, market: resolved("YesWins"), now: T0 }))).toEqual([[ALICE, 2n * BOND]]);
+      const half = BOND / 2n;
+      const noWins = withdrawAssertionParts({ deployment: d, assertion: a, market: resolved("NoWins"), now: T0 });
+      expect(payees(noWins)).toEqual([[BOB, 2n * BOND - half], [TREASURY, half]]);
+      expect(decodeTreasuryTag(datumHex(out(noWins, "forfeit")))).toEqual({ kind: "ForfeitOf", assertion: a.id });
+      expect(payees(withdrawAssertionParts({ deployment: d, assertion: a, market: resolved("YesWins"), now: T0 }))).toEqual([[ALICE, 2n * BOND - half], [TREASURY, half]]);
     });
 
     it("market never settled: after the deadline, by status and court", () => {
@@ -458,23 +547,25 @@ describe.runIf(bundled)("resolver parts", () => {
       const pending = withdrawAssertionParts({ deployment: d, assertion: assertion(d), market: m, now: late });
       expect(payees(pending)).toEqual([[ALICE, BOND]]);
       expect(validityOf(pending)?.from).toBe(late);
-      // Disputed but never taken to court: the claim stands for both bonds.
-      expect(payees(withdrawAssertionParts({ deployment: d, assertion: assertion(d, { status: disputed() }, 2n * BOND), market: m, now: late }))).toEqual([[ALICE, 2n * BOND]]);
       // A court that ruled late still decides.
       const poll = "cc".repeat(32);
       const bound = assertion(d, { status: disputed(poll) }, 2n * BOND);
       const noWins = courtFor(d, "NoWins");
       const receipt = utxo("e1", 0, noWins.address, { lovelace: 1_500_000n, [noWins.hash + poll]: 1n });
       const ruled = withdrawAssertionParts({ deployment: d, assertion: bound, market: m, receipt, now: late });
-      expect(payees(ruled)).toEqual([[BOB, 2n * BOND]]);
+      expect(payees(ruled)).toEqual([[BOB, 2n * BOND - BOND / 2n], [TREASURY, BOND / 2n]]);
       expect(refInputs(ruled)).toEqual(["market", "receipt"]);
-      // A court that never ruled: each side takes its own bond back.
-      expect(payees(withdrawAssertionParts({ deployment: d, assertion: bound, market: m, receipt: null, now: late }))).toEqual([
+      // No receipt: each side takes its own bond back, but only after the claim
+      // deadline (until then a ruling that exists can still be shown).
+      expect(() => withdrawAssertionParts({ deployment: d, assertion: bound, market: m, receipt: null, now: T0 + 300_000 })).toThrow(/claim deadline/);
+      const split = withdrawAssertionParts({ deployment: d, assertion: bound, market: m, receipt: null, now: T0 + 300_001 });
+      expect(payees(split)).toEqual([
         [BOB, BOND],
         [ALICE, BOND],
       ]);
+      expect(validityOf(split)?.from).toBe(T0 + 300_001);
       const self = assertion(d, { status: { kind: "Disputed", disputer: ALICE, disputedAt: T0 + 20_000, court: poll } }, 2n * BOND);
-      expect(payees(withdrawAssertionParts({ deployment: d, assertion: self, market: m, now: late }))).toEqual([[ALICE, 2n * BOND]]);
+      expect(payees(withdrawAssertionParts({ deployment: d, assertion: self, market: m, now: T0 + 300_001 }))).toEqual([[ALICE, 2n * BOND]]);
     });
   });
 });

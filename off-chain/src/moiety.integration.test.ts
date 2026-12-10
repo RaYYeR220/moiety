@@ -100,9 +100,9 @@ type Actor = DevnetActor & { moiety: Moiety };
       treasury,
       bond: 10n * ADA,
       // Short windows so the markets below fit in a few minutes: each market's
-      // resolution window must exceed liveness + court window (3 s) and its
-      // claim window last at least 30 s.
-      liveness: 2_000,
+      // resolution window must exceed liveness + court window (11 s; liveness
+      // has a 10 s floor) and its claim window last at least 30 s.
+      liveness: 10_000,
       courtWindow: 1_000,
       minClaimWindow: 30_000,
     };
@@ -161,8 +161,8 @@ type Actor = DevnetActor & { moiety: Moiety };
       collateral: tusd,
       unit: UNIT_B,
       closeTime: tb + 40_000,
-      resolveDeadline: tb + 45_000,
-      claimDeadline: tb + 95_000,
+      resolveDeadline: tb + 55_000,
+      claimDeadline: tb + 105_000,
       resolver: { kind: "key", hash: admin.key },
     });
     await submit(b.built, admin);
@@ -175,7 +175,7 @@ type Actor = DevnetActor & { moiety: Moiety };
       feeBps: FEE_BPS,
       treasury,
       bond: 10n * ADA,
-      liveness: 2_000,
+      liveness: 10_000,
       courtWindow: 1_000,
       outcome: null,
       unit: UNIT_A,

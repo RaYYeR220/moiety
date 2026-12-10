@@ -25,10 +25,10 @@ export type AssertionStatus =
       kind: "Disputed";
       /** bech32. */
       disputer: string;
-      /** POSIX ms, the upper bound of the disputing transaction. */
+      /** POSIX ms, the upper bound of the disputing transaction (and its poll's start). */
       disputedAt: number;
-      /** The DAO poll (proposal NFT name) judging the dispute, once bound. */
-      court: string | null;
+      /** The DAO poll (proposal NFT name) opened by the dispute to judge it. */
+      court: string;
     };
 
 /** `AssertionDatum`: a claim about a market's outcome, backed by a bond. */
@@ -49,20 +49,19 @@ export type ResolverMint = { kind: "Assert"; seed: OutRef; outputIndex: number }
 
 /** `AssertionSpend`. */
 export type AssertionSpend =
-  | { kind: "Dispute"; outputIndex: number }
-  | { kind: "BindCourt"; proposal: string; outputIndex: number }
+  | { kind: "Dispute"; proposal: string; outputIndex: number }
   | { kind: "Finalize" }
   | { kind: "Rule" }
-  | { kind: "Withdraw" };
+  | { kind: "Withdraw" }
+  /** Spend a plain ada UTxO at the resolver's address into a court seat named after it. */
+  | { kind: "OpenSeat" };
 
 /** `CourtEffects`: the three court ruling scripts, by ruling. */
 export type CourtEffects = { yesWins: string; noWins: string; invalid: string };
 
-const optionData = (value: Data | null): Data => (value === null ? mConStr1([]) : mConStr0([value]));
-
 export function assertionStatusToData(s: AssertionStatus): Data {
   if (s.kind === "Pending") return mConStr0([]);
-  return mConStr1([addressToData(s.disputer), s.disputedAt, optionData(s.court)]);
+  return mConStr1([addressToData(s.disputer), s.disputedAt, s.court]);
 }
 
 export function assertionDatumToData(d: AssertionDatum): Data {
@@ -84,14 +83,14 @@ export function resolverMintToData(r: ResolverMint): Data {
 export function assertionSpendToData(r: AssertionSpend): Data {
   switch (r.kind) {
     case "Dispute":
-      return mConStr(0, [r.outputIndex]);
-    case "BindCourt":
-      return mConStr(1, [r.proposal, r.outputIndex]);
+      return mConStr(0, [r.proposal, r.outputIndex]);
     case "Finalize":
-      return mConStr(2, []);
+      return mConStr(1, []);
     case "Rule":
-      return mConStr(3, []);
+      return mConStr(2, []);
     case "Withdraw":
+      return mConStr(3, []);
+    case "OpenSeat":
       return mConStr(4, []);
   }
 }
@@ -129,12 +128,11 @@ export function decodeAssertionStatus(value: PlutusJson, networkId: number): Ass
   const { index, fields } = constr(value);
   if (index === 0 && fields.length === 0) return { kind: "Pending" };
   if (index !== 1 || fields.length !== 3) throw new Error("Malformed AssertionStatus");
-  const court = constr(fields[2]);
   return {
     kind: "Disputed",
     disputer: decodeAddress(fields[0]!, networkId),
     disputedAt: num(fields[1]),
-    court: court.index === 0 ? bytes(court.fields[0]) : null,
+    court: bytes(fields[2]),
   };
 }
 
@@ -163,15 +161,15 @@ export function decodeAssertionSpend(input: DatumInput): AssertionSpend {
   const { index, fields } = constr(json(input));
   switch (index) {
     case 0:
-      return { kind: "Dispute", outputIndex: num(fields[0]) };
+      return { kind: "Dispute", proposal: bytes(fields[0]), outputIndex: num(fields[1]) };
     case 1:
-      return { kind: "BindCourt", proposal: bytes(fields[0]), outputIndex: num(fields[1]) };
-    case 2:
       return { kind: "Finalize" };
-    case 3:
+    case 2:
       return { kind: "Rule" };
-    case 4:
+    case 3:
       return { kind: "Withdraw" };
+    case 4:
+      return { kind: "OpenSeat" };
     default:
       throw new Error("Malformed AssertionSpend");
   }

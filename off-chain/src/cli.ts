@@ -12,6 +12,9 @@ import {
   buildPublishReferenceScripts,
   buildResolutionPublish,
   buildResolutionRegistration,
+  buildSeatOpening,
+  buildSeatSeed,
+  type Moiety,
 } from "./client.js";
 import {
   type AssetClass,
@@ -22,7 +25,7 @@ import {
   type ProtocolParams,
   type Side,
 } from "./codec.js";
-import { type DaoConfig, listVotes, pollLength, pollPhases } from "./dao.js";
+import { type DaoConfig, findSeat, listVotes, pollLength, pollPhases, seatSeeds } from "./dao.js";
 import { courtStatus, listAssertions } from "./resolver.js";
 import { checkDeployment, type Deployment, SCRIPT_NAMES } from "./deployment.js";
 import { listMarkets, marketPhase, minimumWindows, questionHash } from "./market.js";
@@ -34,6 +37,7 @@ import {
   loadDeployment,
   loadEnv,
   type MoietyEnv,
+  resolveNetwork,
   saveDeployment,
   topupOnDevnet,
   waitForTx,
@@ -60,8 +64,13 @@ const USAGE = `usage: moiety <command> [arguments] [options]
                                            300 s court window, 10 s delay)
   deploy-court [--draft 86400] [--voting 172800] [--tally 86400] [--create 1000] [--cosign 1]
          [--accept 1000] [--vote 1] [--execute 1000] [--mint 1000000] [--token-window 86400]
-         [--apply-delay 600]               a DAO as the court, its demo court token, and the
-                                           optimistic resolver (devnet: 60 s phases)
+         [--apply-delay 600] [--seat <tokens>]
+                                           a DAO as the court, its demo court token, the
+                                           optimistic resolver (devnet: 60 s phases) and the
+                                           court seat (--seat 0: none)
+  open-seat [--seat <tokens>]              open the protocol's court seat: a DAO stake position
+                                           owned by the resolver that opens the poll of any
+                                           dispute (default: the create/accept threshold)
   pause | unpause                          propose and apply the pause flag
   create-market --question <text> [--unit 2000000] [--collateral lovelace|<policy>.<name>]
          [--close 3600] [--resolve-window <s>] [--claim-window <s>]
@@ -69,7 +78,9 @@ const USAGE = `usage: moiety <command> [arguments] [options]
                                            least 1 day to resolve and 30 days to claim
   mint <market> <sets>                     mint complete sets
   burn <market> <sets>                     burn complete sets of an open market
-  place-order <market> <yes|no> <bid|ask> <quantity> <price> [--expires 86400]
+  place-order <market> <yes|no> <bid|ask> <quantity> <price> [--expires <s>]
+                                           the order expires at the market's close (or
+                                           sooner, after --expires seconds)
   fill <txHash#index> <quantity>           fill (part of) an order
   cancel <txHash#index>                    cancel your order
   match <yesBid> <noBid> <quantity>        mint-match a YES bid with a NO bid
@@ -80,8 +91,12 @@ const USAGE = `usage: moiety <command> [arguments] [options]
   optimistic resolution (markets created with --resolver optimistic):
   stake <amount>                           open a DAO stake position with court tokens
   assert <market> <yes|no|invalid>         claim an outcome, locking the market's bond
-  dispute <assertion txHash#index>         dispute it before its liveness ends (same bond)
-  bind-court <assertion>                   open its court poll (and accept it when it can)
+  dispute <assertion txHash#index> [--own]
+                                           dispute it before its liveness ends (same bond),
+                                           opening its court poll from the court seat (or
+                                           your own stake position) and accepting it
+  seat-deposit <tokens>                    add court tokens to the seat and prune its expired
+                                           locks (allowed once it holds 16)
   vote <poll> <yes|no|invalid>             vote a ruling with your stake position
   close-poll <poll>                        end voting, tally and close (waits for each phase)
   finalize <assertion>                     after liveness, an undisputed claim resolves
@@ -264,10 +279,47 @@ async function deployCourt(values: Record<string, string | undefined>): Promise<
   }
   const t = current.dao!.token;
   console.log(`Court deployed; recorded in ${path}`);
-  console.log(`  resolver     ${current.resolver!.hash}  (create markets with --resolver optimistic)`);
   console.log(`  court        yes ${current.court!.yesWins.hash} / no ${current.court!.noWins.hash} / invalid ${current.court!.invalid.hash}`);
   console.log(`  DAO          proposal ${current.dao!.proposal.hash}`);
   console.log(`  court token  ${t.policy}.${t.name} (demo token: mintable until ${when(t.mintableUntil)})`);
+  if (values.seat === "0") {
+    console.log("  no court seat (--seat 0): disputes need DAO stake of their own until `just open-seat`");
+  } else if (minted > 0n) {
+    const next = await connect(env, current);
+    await openSeat(env, provider, wallet, next.moiety!, values.seat);
+  } else {
+    console.log("  next: just open-seat --seat <tokens>  (the court seat lets anyone dispute without DAO stake)");
+  }
+}
+
+/**
+ * Open the court seat: seed it (a plain ada UTxO at the resolver's address),
+ * then spend the seed into a DAO stake position owned by the resolver holding
+ * the wallet's court tokens (default: the larger of the create and accept
+ * thresholds, so the seat's polls go to voting at once).
+ */
+async function openSeat(
+  env: MoietyEnv,
+  provider: ChainProvider,
+  wallet: MeshWallet,
+  moiety: Moiety,
+  seat: string | undefined,
+): Promise<void> {
+  const deployment = moiety.deployment;
+  if (!deployment.resolver) throw new Error("No optimistic resolver deployed: run deploy-court first");
+  if (deployment.dao?.seat) throw new Error(`This deployment already has a court seat (${deployment.dao.seat.name})`);
+  const t = (await moiety.daoSettings()).thresholds;
+  const amount = seat ? int(seat, "--seat") : [t.create, t.accept, t.cosign].reduce((a, b) => (a > b ? a : b));
+  const network = await resolveNetwork(env, provider);
+  const input = { provider, network, wallet, deployment };
+  if ((await seatSeeds(provider, deployment)).length === 0) {
+    console.log(`Seeding the court seat: ${await submit(provider, wallet, await buildSeatSeed(input))}`);
+  }
+  const { built, deployment: next } = await buildSeatOpening({ ...input, amount });
+  console.log(`Opened the court seat with ${fmt(amount)} court tokens: ${await submit(provider, wallet, built)}`);
+  const path = deploymentPath(env.networkName);
+  saveDeployment(next, path);
+  console.log(`  seat ${next.dao!.seat!.name}; recorded in ${path}`);
 }
 
 /** After `waitFor`, run `step`; print what is being waited for. */
@@ -399,6 +451,12 @@ async function status(market?: string): Promise<void> {
       `Court: resolver ${deployment.resolver!.hash}; DAO phases ${t.draftLength / 1000}/${t.votingLength / 1000}/` +
         `${t.tallyLength / 1000}s; demo court token ${deployment.dao.token.policy}.${deployment.dao.token.name}`,
     );
+    const seat = await findSeat(provider, deployment);
+    console.log(
+      seat
+        ? `  court seat ${seat.name}: ${fmt(seat.stake)} court tokens, ${seat.datum.locks.length} lock(s)`
+        : "  no court seat yet (just open-seat): disputes need --own stake",
+    );
   }
   if (env.mnemonic !== null) {
     const { moiety } = await connect(env, deployment);
@@ -432,6 +490,8 @@ async function main(): Promise<void> {
       execute: { type: "string" },
       mint: { type: "string" },
       "token-window": { type: "string" },
+      seat: { type: "string" },
+      own: { type: "boolean" },
       question: { type: "string" },
       unit: { type: "string" },
       collateral: { type: "string" },
@@ -459,6 +519,16 @@ async function main(): Promise<void> {
       return deploy(values as Record<string, string | undefined>);
     case "deploy-court":
       return deployCourt(values as Record<string, string | undefined>);
+    case "open-seat": {
+      const { env, provider, wallet, moiety } = await session();
+      return openSeat(env, provider, wallet, moiety, values.seat);
+    }
+    case "seat-deposit": {
+      const { provider, wallet, moiety } = await session();
+      const amount = int(args[0], "tokens");
+      console.log(`Deposited ${fmt(amount)} court tokens to the seat: ${await submit(provider, wallet, await moiety.depositToSeat(amount))}`);
+      return;
+    }
     case "pause":
       return setPaused(true);
     case "unpause":
@@ -512,13 +582,19 @@ async function main(): Promise<void> {
       const [market, side, kind, quantity, price] = args;
       if (!market) throw new Error("usage: place-order <market> <yes|no> <bid|ask> <quantity> <price>");
       const { provider, wallet, moiety } = await session();
+      const { closeTime } = (await moiety.market(market)).datum;
+      // Orders expire at the market's close by default (a horizon never runs
+      // past it), so nobody fills them once the outcome may be known.
+      const expires = values.expires
+        ? Math.min((await moiety.now()) + seconds(values.expires, 0, "--expires"), closeTime)
+        : closeTime;
       const built = await moiety.placeOrder({
         market,
         side: pick(SIDES, side, "side"),
         kind: pick(KINDS, kind, "kind"),
         quantity: int(quantity, "quantity"),
         price: int(price, "price"),
-        expires: (await moiety.now()) + seconds(values.expires, 86_400, "--expires"),
+        expires,
       });
       const txHash = await submit(provider, wallet, built);
       const order = built.outputs.find((o) => o.label === "order")!;
@@ -597,28 +673,20 @@ async function main(): Promise<void> {
       console.log(`  disputes accepted until ${when(datum.livenessEnd)}; then anyone can finalize it`);
       return;
     }
-    case "dispute":
     case "finalize":
     case "withdraw-assertion": {
       if (!args[0]) throw new Error(`usage: ${command} <assertion txHash#index>`);
       const { provider, wallet, moiety } = await session();
       const ref = parseRef(args[0]);
-      const built =
-        command === "dispute"
-          ? await moiety.dispute(ref)
-          : command === "finalize"
-            ? await moiety.finalize(ref)
-            : await moiety.withdrawAssertion(ref);
-      const txHash = await submit(provider, wallet, built);
-      const out = built.outputs.find((o) => o.label === "assertion");
-      console.log(`${command} done (tx ${txHash})${out ? `; the assertion continues at ${refString(out)}` : ""}`);
+      const built = command === "finalize" ? await moiety.finalize(ref) : await moiety.withdrawAssertion(ref);
+      console.log(`${command} done: ${await submit(provider, wallet, built)}`);
       return;
     }
-    case "bind-court": {
-      if (!args[0]) throw new Error("usage: bind-court <assertion txHash#index>");
+    case "dispute": {
+      if (!args[0]) throw new Error("usage: dispute <assertion txHash#index> [--own]");
       const { provider, wallet, moiety } = await session();
-      const { built, poll } = await moiety.bindCourt(parseRef(args[0]));
-      console.log(`Court poll ${poll} opened and bound: ${await submit(provider, wallet, built)}`);
+      const { built, poll } = await moiety.dispute(parseRef(args[0]), { own: values.own === true });
+      console.log(`Disputed; court poll ${poll} opened ${values.own ? "from your stake" : "by the court seat"}: ${await submit(provider, wallet, built)}`);
       console.log(`  the assertion continues at ${refString(built.outputs.find((o) => o.label === "assertion")!)}`);
       const opened = await moiety.poll(poll);
       if (opened.datum.status.kind === "Draft" && opened.datum.status.cosigningStake >= opened.datum.thresholds.accept) {

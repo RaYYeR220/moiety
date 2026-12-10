@@ -293,7 +293,11 @@ describe.runIf(bundled)("market parts", () => {
     // ...and claim_deadline − resolve_deadline must be at least min_claim_window (50 s).
     expect(make({ ...terms(), claimDeadline: terms().resolveDeadline + 49_999 })).toThrow(/claim window/);
     expect(make({ ...terms(), claimDeadline: terms().resolveDeadline + 50_000 })).not.toThrow();
-    expect(make(terms(), settings(d, { bond: 0n }))).toThrow(/bond/);
+    // New markets refuse parameters below the floors.
+    expect(make(terms(), settings(d, { bond: 999_999n }))).toThrow(/floors/);
+    expect(make(terms(), settings(d, { liveness: 9_999 }))).toThrow(/floors/);
+    expect(make(terms(), settings(d, { minClaimWindow: 9_999 }))).toThrow(/floors/);
+    expect(make(terms(), settings(d, { bond: 1_000_000n, liveness: 10_000, minClaimWindow: 10_000 }))).not.toThrow();
   });
 
   it("resolves inside [close, deadline], signed by the resolver key, changing only the outcome", () => {
@@ -458,6 +462,9 @@ describe.runIf(bundled)("book parts", () => {
     const ask = outputs(placeOrderParts({ deployment: d, market: m, owner: base.owner, side: "No", kind: "Ask", price: 1_200_000n, quantity: 4n, expires: base.expires }))[0]!;
     expect(valueOfOutput(ask)[no]).toBe(4n);
     expect(decodeOrderDatum(datumOf(ask))).toMatchObject({ side: "No", kind: "Ask", price: 1_200_000n });
+    // Without an expiry, an order expires at the market's close.
+    const resting = outputs(placeOrderParts({ deployment: d, market: m, owner: base.owner, side: "Yes", kind: "Bid", price: 1_000_000n, quantity: 1n }))[0]!;
+    expect(decodeOrderDatum(datumOf(resting)).expires).toBe(m.datum.closeTime);
   });
 
   it("fills part of an ask: shares out, at least price × quantity in, same terms, previous = itself", () => {
@@ -495,10 +502,13 @@ describe.runIf(bundled)("book parts", () => {
   it("only grows the lovelace of a token bid", () => {
     const datum = { ...base, collateral: TOKEN, price: 300n };
     const bid = order(d, datum, { lovelace: 1_200_000n, [TOKEN_UNIT]: 3000n });
-    const value = valueOfOutput(outputLabelled(fillOrderParts({ deployment: d, market: m, order: bid, quantity: 4n, validUntil: T0 }), "order"));
+    const tokenMarket = marketRef(d, {}, TOKEN);
+    const value = valueOfOutput(outputLabelled(fillOrderParts({ deployment: d, market: tokenMarket, order: bid, quantity: 4n, validUntil: T0 }), "order"));
     expect(value[TOKEN_UNIT]).toBe(1800n);
     expect(value[yes]).toBe(4n);
     expect(value.lovelace).toBeGreaterThanOrEqual(1_200_000n);
+    // Prices are quoted in the market's own collateral.
+    expect(() => fillOrderParts({ deployment: d, market: m, order: bid, quantity: 4n, validUntil: T0 })).toThrow(/collateral/);
   });
 
   it("cancels with the owner's signature", () => {

@@ -157,8 +157,12 @@ export function placeOrderParts(p: {
   /** Collateral base units per share. */
   price: bigint;
   quantity: bigint;
-  /** POSIX ms after which the order can no longer be filled. */
-  expires: number;
+  /**
+   * POSIX ms after which the order can no longer be filled. Default: the
+   * market's close, so a resting order is never filled between the outcome
+   * becoming known and being recorded.
+   */
+  expires?: number;
   coinsPerUtxoSize?: number;
 }): PartEntry[] {
   const { deployment, market } = p;
@@ -173,7 +177,7 @@ export function placeOrderParts(p: {
     kind: p.kind,
     collateral: market.datum.collateral,
     price: p.price,
-    expires: p.expires,
+    expires: p.expires ?? market.datum.closeTime,
     previous: null,
   };
   const share = orderShareUnit(deployment, datum);
@@ -269,6 +273,10 @@ export function fillOrderParts(p: {
 }): PartEntry[] {
   const leg = fillLeg(p);
   if (leg.datum.market !== p.market.id) throw new Error("The order is not on this market");
+  const [mine, theirs] = [leg.datum.collateral, p.market.datum.collateral];
+  if (mine.policy !== theirs.policy || mine.name !== theirs.name) {
+    throw new Error("The order is not priced in the market's collateral");
+  }
   if (p.market.datum.outcome !== null) throw new Error("The market is resolved: its book is closed");
   const until = Math.min(p.validUntil, leg.datum.expires, p.market.datum.resolveDeadline);
   if (p.validFrom !== undefined && until <= p.validFrom) {

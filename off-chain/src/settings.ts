@@ -24,6 +24,7 @@ import { DEFAULT_COINS_PER_UTXO_SIZE, jsonToData, minLovelace } from "./chain.js
 import {
   decodeProtocolSettings,
   type OutRef,
+  PARAM_FLOORS,
   type PlutusJson,
   type ProtocolParams,
   protocolSettingsToData,
@@ -166,11 +167,13 @@ export function checkProtocolParams(p: ProtocolParams): void {
     throw new Error("fee_bps must be an integer in [0, 1000]");
   }
   if (p.creationFee < 0n) throw new Error("creation_fee must not be negative");
-  // New markets snapshot these and refuse a non-positive bond or liveness.
-  if (p.bond <= 0n || p.liveness <= 0) throw new Error("bond and liveness must be positive");
-  if (p.courtWindow < 0 || p.minClaimWindow < 0) {
-    throw new Error("court_window and min_claim_window must not be negative");
+  // New markets snapshot these and refuse them below the floors.
+  if (p.bond < PARAM_FLOORS.bond) throw new Error(`bond must be at least ${PARAM_FLOORS.bond} lovelace`);
+  if (p.liveness < PARAM_FLOORS.liveness) throw new Error(`liveness must be at least ${PARAM_FLOORS.liveness} ms`);
+  if (p.minClaimWindow < PARAM_FLOORS.minClaimWindow) {
+    throw new Error(`min_claim_window must be at least ${PARAM_FLOORS.minClaimWindow} ms`);
   }
+  if (p.courtWindow < 0) throw new Error("court_window must not be negative");
 }
 
 /**

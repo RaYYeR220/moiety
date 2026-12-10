@@ -104,9 +104,20 @@ sweep *args: _install
 
 # Options: [--draft <s>] [--voting <s>] [--tally <s>] [--create N] [--cosign N]
 #   [--accept N] [--vote N] [--execute N] [--mint N] [--token-window <s>] [--apply-delay <s>]
-# A DAO court (demo court token), its three rulings and the resolver.
+#   [--seat N]
+# A DAO court (demo court token), its three rulings, the resolver and the court
+# seat (--seat 0 skips it).
 deploy-court *args: _install
     @npm run --silent start -- deploy-court "$@"
+
+# [--seat N]: open the court seat (a stake position the resolver owns, which opens
+# the poll of any dispute), seeded by a plain ada UTxO at the resolver's address.
+open-seat *args: _install
+    @npm run --silent start -- open-seat "$@"
+
+# <tokens>: add court tokens to the seat and prune its expired locks (once it holds 16).
+seat-deposit *args: _install
+    @npm run --silent start -- seat-deposit "$@"
 
 # <amount>: open a DAO stake position with court tokens.
 stake *args: _install
@@ -116,13 +127,10 @@ stake *args: _install
 assert *args: _install
     @npm run --silent start -- assert "$@"
 
-# <assertion txHash#index>: dispute it before its liveness ends (same bond).
+# <assertion txHash#index> [--own]: dispute it before its liveness ends (same bond),
+# opening its court poll from the court seat (or your own stake) and accepting it.
 dispute *args: _install
     @npm run --silent start -- dispute "$@"
-
-# <assertion txHash#index>: open its court poll in the same transaction (and accept it).
-bind-court *args: _install
-    @npm run --silent start -- bind-court "$@"
 
 # <poll> <yes|no|invalid>: vote a ruling with your stake position.
 vote *args: _install

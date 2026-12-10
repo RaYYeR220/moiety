@@ -31,6 +31,7 @@ import {
   type OutRef,
   type Outcome,
   outRefToData,
+  PARAM_FLOORS,
   type ProtocolParams,
   resolveRedeemer,
   treasuryTagToData,
@@ -108,8 +109,17 @@ export function checkTerms(terms: MarketTerms, params: ProtocolParams): void {
   if (terms.unit <= 0n || terms.unit % 2n !== 0n) fail("unit must be positive and even");
   if (!/^[0-9a-f]{56}$/.test(terms.resolver.hash)) fail("resolver must be a 28-byte hash");
   if (params.feeBps < 0 || params.feeBps > MAX_FEE_BPS) fail(`fee_bps must be in [0, ${MAX_FEE_BPS}]`);
-  if (params.bond <= 0n || params.liveness <= 0 || params.courtWindow < 0 || params.minClaimWindow < 0) {
-    fail("Settings must hold a positive bond and liveness and non-negative windows");
+  if (
+    params.bond < PARAM_FLOORS.bond ||
+    params.liveness < PARAM_FLOORS.liveness ||
+    params.minClaimWindow < PARAM_FLOORS.minClaimWindow ||
+    params.courtWindow < 0 ||
+    params.creationFee < 0n
+  ) {
+    fail(
+      `Settings hold parameters below the floors new markets enforce (bond >= ${PARAM_FLOORS.bond}, ` +
+        `liveness >= ${PARAM_FLOORS.liveness} ms, min_claim_window >= ${PARAM_FLOORS.minClaimWindow} ms)`,
+    );
   }
   const { closeTime, resolveDeadline, claimDeadline } = terms;
   if (!(closeTime < resolveDeadline)) fail("close_time must precede resolve_deadline");

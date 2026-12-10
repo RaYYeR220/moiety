@@ -109,6 +109,12 @@ export type ProtocolParams = {
   minClaimWindow: number;
 };
 
+/**
+ * Floors every new market enforces on the parameters it snapshots (the market
+ * validator's `min_bond`, `min_liveness`, `min_claim_window`).
+ */
+export const PARAM_FLOORS = { bond: 1_000_000n, liveness: 10_000, minClaimWindow: 10_000 } as const;
+
 /** `TreasuryTag`, the inline datum of every payment to the treasury. */
 export type TreasuryTag =
   | { kind: "CreationFee"; market: string }
