@@ -15,6 +15,7 @@
 //   Outcome        = YesWins 0 | NoWins 1 | Invalid 2
 //   MarketDatum    = 0 [question, collateral, unit, close_time,
 //                       resolve_deadline, claim_deadline, resolver, fee_bps,
+//                       treasury, bond, liveness, court_window,
 //                       outcome: Option<Outcome>]
 //   VaultDatum     = 0 [market]
 //   OrderDatum     = 0 [owner, market, side, kind, collateral, price, expires,
@@ -35,6 +36,17 @@ env {
     resolver_script: Bytes,
     /// The contracts-library Settings UTxO, read as a reference input.
     settings_ref: UtxoRef,
+    /// UTxO carrying the resolver as a reference script, for its withdraw-0.
+    resolver_script_ref: UtxoRef,
+    /// The resolver's script stake-address bytes (its reward account).
+    resolver_stake_address: Bytes,
+}
+
+// The resolver's withdraw-0: markets naming the resolver accept a resolution
+// only when this script runs and approves it.
+policy ResolverStake {
+    ref: resolver_script_ref,
+    hash: resolver_stake_address,
 }
 
 /// Opens markets and pays the creation fee.
@@ -146,6 +158,10 @@ type MarketDatum {
     claim_deadline: Int,
     resolver: Credential,
     fee_bps: Int,
+    treasury: PlutusAddress,
+    bond: Int,
+    liveness: Int,
+    court_window: Int,
     outcome: OptionalOutcome,
 }
 
@@ -535,8 +551,10 @@ tx place_order(
 }
 
 /// Fill part of an ask: take `shares` of the maker's side and pay at least
-/// `payment_lovelace` into the order's continuation.
+/// `payment_lovelace` into the order's continuation. Lands before the
+/// market's resolve deadline, while it is unresolved.
 tx fill_ask(
+    market_ref: UtxoRef,
     order_ref: UtxoRef,
     continued: OrderDatum,
     share_name: Bytes,
@@ -544,6 +562,11 @@ tx fill_ask(
     payment_lovelace: Int,
     until_slot: Int,
 ) {
+    // The book trades only while the market is unresolved.
+    reference market {
+        ref: market_ref,
+    }
+
     input order_in {
         from: Book,
         ref: order_ref,
@@ -713,8 +736,9 @@ tx cancel_order(
 
 // ## Optimistic resolution
 
-/// Assert an outcome with a bond. Lands after the close; `assertion` carries
-/// `asserted_at` at or after `until_slot`'s time and the liveness end.
+/// Assert an outcome with the market's bond. Lands after the close;
+/// `assertion` carries `asserted_at` equal to the time of `until_slot` and
+/// `liveness_end = asserted_at + liveness`. Settings is not read.
 tx assert_outcome(
     seed: UtxoRef,
     seed_tx: Bytes,
@@ -728,10 +752,6 @@ tx assert_outcome(
 ) {
     reference market {
         ref: market_ref,
-    }
-
-    reference settings {
-        ref: settings_ref,
     }
 
     input funding {
@@ -778,13 +798,20 @@ tx assert_outcome(
     }
 }
 
-/// Challenge a pending assertion before its liveness ends by matching its bond.
+/// Challenge a pending assertion before its liveness ends by matching the
+/// market's bond; `disputed` carries `disputed_at` equal to the time of
+/// `until_slot`.
 tx dispute(
+    market_ref: UtxoRef,
     assertion_ref: UtxoRef,
     disputed: AssertionDatum,
     bond_lovelace: Int,
     until_slot: Int,
 ) {
+    reference market {
+        ref: market_ref,
+    }
+
     input assertion_in {
         from: Assertions,
         ref: assertion_ref,
@@ -821,5 +848,173 @@ tx dispute(
     cardano::plutus_witness {
         version: 3,
         script: resolver_script,
+    }
+}
+
+/// Finalize an undisputed assertion after its liveness: resolve the market
+/// to the asserted outcome (authorized by the resolver's withdraw-0), burn the
+/// assertion NFT and return the bond to the proposer under the assertion's tag.
+tx finalize(
+    assertion_ref: UtxoRef,
+    assertion_tx: Bytes,
+    assertion_index: Int,
+    assertion_id: Bytes,
+    market_ref: UtxoRef,
+    resolved: MarketDatum,
+    outcome: Outcome,
+    returned_lovelace: Int,
+    since_slot: Int,
+    until_slot: Int,
+) {
+    input assertion_in {
+        from: Assertions,
+        ref: assertion_ref,
+        redeemer: AssertionSpend::Finalize {},
+    }
+
+    input market_in {
+        from: Markets,
+        ref: market_ref,
+        redeemer: MarketSpend::Resolve {
+            outcome: outcome,
+            output_index: 0,
+        },
+    }
+
+    input gas {
+        from: Proposer,
+        min_amount: fees,
+    }
+
+    burn {
+        amount: AnyAsset(resolver_policy, assertion_id, 1),
+        redeemer: ResolverMint::Retire {},
+    }
+
+    output market_out {
+        to: Markets,
+        amount: market_in,
+        datum: resolved,
+    }
+
+    output bond_out {
+        to: Proposer,
+        amount: Ada(returned_lovelace),
+        datum: OutputReference {
+            transaction_id: assertion_tx,
+            output_index: assertion_index,
+        },
+    }
+
+    output {
+        to: Proposer,
+        amount: gas + assertion_in - AnyAsset(resolver_policy, assertion_id, 1) - Ada(returned_lovelace) - fees,
+    }
+
+    cardano::withdrawal {
+        from: ResolverStake,
+        amount: 0,
+        redeemer: 0,
+    }
+
+    validity {
+        since_slot: since_slot,
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Proposer,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: market_script,
+    }
+}
+
+/// Apply a court ruling: the receipt the winning ruling script left (a
+/// reference input) decides the outcome; the market resolves to it and the
+/// side the ruling agrees with takes both bonds.
+tx rule(
+    receipt_ref: UtxoRef,
+    assertion_ref: UtxoRef,
+    assertion_tx: Bytes,
+    assertion_index: Int,
+    assertion_id: Bytes,
+    market_ref: UtxoRef,
+    resolved: MarketDatum,
+    ruling: Outcome,
+    winner: Address,
+    pot_lovelace: Int,
+    until_slot: Int,
+) {
+    reference receipt {
+        ref: receipt_ref,
+    }
+
+    input assertion_in {
+        from: Assertions,
+        ref: assertion_ref,
+        redeemer: AssertionSpend::Rule {},
+    }
+
+    input market_in {
+        from: Markets,
+        ref: market_ref,
+        redeemer: MarketSpend::Resolve {
+            outcome: ruling,
+            output_index: 0,
+        },
+    }
+
+    input gas {
+        from: Proposer,
+        min_amount: fees,
+    }
+
+    burn {
+        amount: AnyAsset(resolver_policy, assertion_id, 1),
+        redeemer: ResolverMint::Retire {},
+    }
+
+    output market_out {
+        to: Markets,
+        amount: market_in,
+        datum: resolved,
+    }
+
+    output pot_out {
+        to: winner,
+        amount: Ada(pot_lovelace),
+        datum: OutputReference {
+            transaction_id: assertion_tx,
+            output_index: assertion_index,
+        },
+    }
+
+    output {
+        to: Proposer,
+        amount: gas + assertion_in - AnyAsset(resolver_policy, assertion_id, 1) - Ada(pot_lovelace) - fees,
+    }
+
+    cardano::withdrawal {
+        from: ResolverStake,
+        amount: 0,
+        redeemer: 0,
+    }
+
+    validity {
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Proposer,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: market_script,
     }
 }
