@@ -2,6 +2,11 @@
 //// its outcome. The market UTxO is touched by exactly two transactions in its
 //// life, creation and resolution; every other contract reads it as a
 //// reference input, so trading never contends on it.
+////
+//// Every parameter a market depends on later (fee, treasury, bond, liveness,
+//// court window) is copied from Settings into the market at creation. Settings
+//// is never read again for that market, so whoever controls Settings can shape
+//// future markets but cannot reach into a live one.
 
 use aiken/collection/dict
 use aiken/collection/list
@@ -16,7 +21,7 @@ use moiety/types.{
 }
 use moiety/utils.{
   derive_id, ends_by, is_valid_asset, max_fee_bps, paid_with_tag, read_params,
-  script_address, starts_from,
+  script_address, starts_from, well_formed_address,
 }
 
 /// Minting policy of the market NFT.
@@ -49,14 +54,16 @@ pub fn validate_create(
   and {
     !params.paused,
     well_formed(datum, params),
-    // Created strictly before trading closes.
+    // Created at or before the close: the validity range ends by then.
     ends_by(tx.validity_range, datum.close_time),
     // The creation fee is paid to the treasury under this market's tag.
     paid_with_tag(tx.outputs, params.treasury, CreationFee { market }) >= params.creation_fee,
   }
 }
 
-/// Terms a market must satisfy at creation.
+/// Terms a market must satisfy at creation: sane values, every snapshotted
+/// parameter equal to Settings, and windows long enough for resolution to
+/// complete (liveness and a court) and for winners to claim.
 pub fn well_formed(datum: MarketDatum, params: ProtocolParams) -> Bool {
   and {
     datum.outcome == None,
@@ -64,15 +71,29 @@ pub fn well_formed(datum: MarketDatum, params: ProtocolParams) -> Bool {
     is_valid_asset(datum.collateral),
     datum.unit > 0,
     datum.unit % 2 == 0,
-    datum.close_time < datum.resolve_deadline,
-    datum.resolve_deadline < datum.claim_deadline,
-    datum.fee_bps == params.fee_bps,
-    datum.fee_bps >= 0,
-    datum.fee_bps <= max_fee_bps,
     when datum.resolver is {
       VerificationKey(hash) -> bytearray.length(hash) == 28
       Script(hash) -> bytearray.length(hash) == 28
     },
+    // Snapshots of Settings.
+    datum.fee_bps == params.fee_bps,
+    datum.treasury == params.treasury,
+    datum.bond == params.bond,
+    datum.liveness == params.liveness,
+    datum.court_window == params.court_window,
+    // Sane values, whatever Settings says.
+    datum.fee_bps >= 0,
+    datum.fee_bps <= max_fee_bps,
+    well_formed_address(datum.treasury),
+    datum.bond > 0,
+    datum.liveness > 0,
+    datum.court_window >= 0,
+    params.min_claim_window >= 0,
+    // Windows.
+    datum.close_time < datum.resolve_deadline,
+    datum.resolve_deadline - datum.close_time > datum.liveness + datum.court_window,
+    datum.claim_deadline - datum.resolve_deadline >= params.min_claim_window,
+    datum.resolve_deadline < datum.claim_deadline,
   }
 }
 
@@ -87,6 +108,11 @@ pub fn validate_resolve(
   expect Some(own_input) = list.find(
     tx.inputs,
     fn(input) { input.output_reference == own_ref },
+  )
+  // Only a genuine market UTxO (holding its NFT) is ever resolved.
+  expect Script(own_policy) = own_input.output.address.payment_credential
+  expect [Pair(_, 1)] = dict.to_pairs(
+    assets.tokens(own_input.output.value, own_policy),
   )
   expect Some(output) = list.at(tx.outputs, output_index)
   expect  

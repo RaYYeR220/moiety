@@ -47,13 +47,21 @@ fn fill_tx(datum: OrderDatum, before: Assets, after: Assets) -> Transaction {
   Transaction {
     ..tx(),
     inputs: [order_input(0, datum, before)],
+    reference_inputs: [fixtures.market_input(fixtures.terms(ada, None))],
     outputs: [order_output(continued(datum, 0), after)],
     validity_range: range(0, expires),
   }
 }
 
 fn fill(datum: OrderDatum, t: Transaction) -> Bool {
-  validate_order(shares_policy, datum, Fill, out_ref(4, 0), t)
+  validate_order(
+    fixtures.market_policy,
+    shares_policy,
+    datum,
+    Fill,
+    out_ref(4, 0),
+    t,
+  )
 }
 
 // ## Asks: the maker sells shares
@@ -246,7 +254,14 @@ test two_identical_orders_cannot_share_one_continuation() fail {
     outputs: [order_output(continued(ask, 0), after)],
     validity_range: range(0, expires),
   }
-  fill(ask, t) && validate_order(shares_policy, ask, Fill, out_ref(4, 1), t)
+  fill(ask, t) && validate_order(
+    fixtures.market_policy,
+    shares_policy,
+    ask,
+    Fill,
+    out_ref(4, 1),
+    t,
+  )
 }
 
 test a_zero_price_order_is_never_fillable() fail {
@@ -256,11 +271,68 @@ test a_zero_price_order_is_never_fillable() fail {
   fill(ask, fill_tx(ask, before, after))
 }
 
+// ## Stale orders: trading stops once the market is settled
+
+/// After the market resolves NO, a resting YES bid must not buy worthless
+/// YES shares from whoever arrives first.
+test fill_fails_after_the_market_is_resolved() fail {
+  let bid = order(Yes, Bid, 600_000)
+  let before = from_lovelace(2_000_000 + 10 * 600_000)
+  let after = from_lovelace(2_000_000 + 6 * 600_000)
+    |> assets.merge(shares(Yes, 4))
+  let t = fill_tx(bid, before, after)
+  fill(
+    bid,
+    Transaction {
+      ..t,
+      reference_inputs: [
+        fixtures.market_input(fixtures.terms(ada, Some(types.NoWins))),
+      ],
+    },
+  )
+}
+
+test fill_fails_past_the_resolve_deadline() fail {
+  let bid = OrderDatum { ..order(Yes, Bid, 600_000), expires: 5_000_000 }
+  let before = from_lovelace(2_000_000 + 10 * 600_000)
+  let after = from_lovelace(2_000_000 + 6 * 600_000)
+    |> assets.merge(shares(Yes, 4))
+  let t = fill_tx(bid, before, after)
+  fill(
+    bid,
+    Transaction {
+      ..t,
+      validity_range: range(
+        fixtures.resolve_deadline,
+        fixtures.resolve_deadline + 1,
+      ),
+    },
+  )
+}
+
+test fill_fails_without_the_market_reference() fail {
+  let ask = order(Yes, Ask, 600_000)
+  let before = from_lovelace(2_000_000) |> assets.merge(shares(Yes, 10))
+  let after = from_lovelace(2_000_000 + 4 * 600_000)
+    |> assets.merge(shares(Yes, 6))
+  fill(ask, Transaction { ..fill_tx(ask, before, after), reference_inputs: [] })
+}
+
+test fill_after_close_before_resolution_still_trades() {
+  let ask = OrderDatum { ..order(Yes, Ask, 600_000), expires: 1_500_000 }
+  let before = from_lovelace(2_000_000) |> assets.merge(shares(Yes, 10))
+  let after = from_lovelace(2_000_000 + 4 * 600_000)
+    |> assets.merge(shares(Yes, 6))
+  let t = fill_tx(ask, before, after)
+  fill(ask, Transaction { ..t, validity_range: range(1_100_000, 1_200_000) })
+}
+
 // ## Cancel
 
 test owner_cancels() {
   let ask = order(Yes, Ask, 600_000)
   validate_order(
+    fixtures.market_policy,
     shares_policy,
     ask,
     Cancel,
@@ -272,6 +344,7 @@ test owner_cancels() {
 test stranger_cannot_cancel() fail {
   let ask = order(Yes, Ask, 600_000)
   validate_order(
+    fixtures.market_policy,
     shares_policy,
     ask,
     Cancel,
@@ -286,6 +359,7 @@ test a_script_owner_cancels_through_its_withdrawal() {
     owner: Script(resolver_hash),
   }
   validate_order(
+    fixtures.market_policy,
     shares_policy,
     ask,
     Cancel,
@@ -346,8 +420,22 @@ fn matched(yes_price: Int, no_price: Int, t: Transaction) -> Bool {
     owner: VerificationKey(bob_key),
   }
   and {
-    validate_order(shares_policy, yes_bid, Fill, out_ref(4, 0), t),
-    validate_order(shares_policy, no_bid, Fill, out_ref(4, 1), t),
+    validate_order(
+      fixtures.market_policy,
+      shares_policy,
+      yes_bid,
+      Fill,
+      out_ref(4, 0),
+      t,
+    ),
+    validate_order(
+      fixtures.market_policy,
+      shares_policy,
+      no_bid,
+      Fill,
+      out_ref(4, 1),
+      t,
+    ),
     validate_settle(
       fixtures.market_policy,
       settings_policy,

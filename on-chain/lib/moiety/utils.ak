@@ -8,7 +8,7 @@ use aiken/collection/pairs
 use aiken/crypto.{ScriptHash, blake2b_224}
 use aiken/interval.{Finite}
 use aiken/primitive/bytearray
-use cardano/address.{Address, Script}
+use cardano/address.{Address, Credential, Inline, Script, VerificationKey}
 use cardano/assets.{AssetName, Assets, PolicyId}
 use cardano/transaction.{
   InlineDatum, Input, Output, OutputReference, Redeemer, ScriptPurpose,
@@ -120,6 +120,25 @@ pub fn only_lovelace_and(value: Assets, asset: AssetClass) -> Bool {
 /// `value` with `asset` removed entirely.
 pub fn without_asset(value: Assets, asset: AssetClass) -> Assets {
   assets.add(value, asset.policy, asset.name, -amount_of(value, asset))
+}
+
+/// An address every output can be built to: 28-byte payment hash and either
+/// no stake part or an inline 28-byte stake credential (no pointers).
+pub fn well_formed_address(address: Address) -> Bool {
+  credential_hash_ok(address.payment_credential) && when
+    address.stake_credential
+  is {
+    None -> True
+    Some(Inline(credential)) -> credential_hash_ok(credential)
+    Some(_) -> False
+  }
+}
+
+fn credential_hash_ok(credential: Credential) -> Bool {
+  when credential is {
+    VerificationKey(hash) -> bytearray.length(hash) == 28
+    Script(hash) -> bytearray.length(hash) == 28
+  }
 }
 
 /// Canonical script address with no stake credential.

@@ -60,9 +60,18 @@ pub type MarketDatum {
   /// Who declares the outcome: a key, a multisig, a DAO, a smart wallet or
   /// the Moiety optimistic resolver (pluggable authorization).
   resolver: Credential,
-  /// Fee on winning payouts in basis points, copied from Settings at creation
-  /// so a later Settings change can never reach into a live market.
+  /// Fee on winning payouts in basis points. Like every field below, it is
+  /// copied from Settings at creation, so a later Settings change can never
+  /// reach into a live market.
   fee_bps: Int,
+  /// Receives sweeps and forfeited bonds of this market.
+  treasury: Address,
+  /// The exact bond (lovelace) for an assertion and for a dispute.
+  bond: Int,
+  /// POSIX ms an undisputed assertion waits before it can finalize.
+  liveness: Int,
+  /// POSIX ms reserved after liveness for a disputed assertion's court.
+  court_window: Int,
   /// `None` while open; set once, by the resolver.
   outcome: Option<Outcome>,
 }
@@ -142,8 +151,9 @@ pub type ProtocolSettings {
 }
 
 pub type ProtocolParams {
-  /// Blocks new markets, new shares, new assertions. Never blocks exits:
-  /// burns, redemptions, refunds, cancels and sweeps always work.
+  /// Blocks new markets and new shares. Never blocks exits or resolution:
+  /// burns, redemptions, refunds, fills, cancels, assertions, disputes and
+  /// sweeps never read Settings.
   paused: Bool,
   /// Fee on winning payouts, in basis points of the payout, at most
   /// `max_fee_bps`. Snapshotted into each new market; retained in the vaults
@@ -151,12 +161,18 @@ pub type ProtocolParams {
   fee_bps: Int,
   /// Lovelace paid to the treasury for every new market.
   creation_fee: Int,
-  /// Where creation fees, sweeps and forfeited bonds go.
+  /// Where creation fees go; snapshotted into each market for its sweeps and
+  /// forfeited bonds.
   treasury: Address,
-  /// Minimum bond (lovelace) for an assertion and for a dispute.
-  min_bond: Int,
+  /// The exact bond (lovelace) of an assertion and of a dispute.
+  bond: Int,
   /// POSIX ms an undisputed assertion must wait before it finalizes.
   liveness: Int,
+  /// POSIX ms a court needs to rule (at least the DAO's draft, voting and
+  /// tally lengths together).
+  court_window: Int,
+  /// Shortest allowed gap between a market's resolve and claim deadlines.
+  min_claim_window: Int,
 }
 
 /// Tag carried by every payment to the treasury, so one output can never be
@@ -173,12 +189,12 @@ pub type AssertionDatum {
   outcome: Outcome,
   /// Receives the bonds if the assertion stands.
   proposer: Address,
-  /// Bond posted by the proposer, in lovelace.
+  /// Bond posted by the proposer, in lovelace: the market's bond.
   bond: Int,
-  /// POSIX ms, at or after the upper bound of the asserting transaction.
+  /// POSIX ms, the upper bound of the asserting transaction.
   asserted_at: Int,
-  /// POSIX ms, `asserted_at + liveness` with the liveness read from Settings
-  /// when the assertion was made. Disputes are accepted until this instant.
+  /// POSIX ms, `asserted_at + liveness` with the market's liveness. Disputes
+  /// are accepted until this instant.
   liveness_end: Int,
   status: AssertionStatus,
 }
@@ -187,7 +203,7 @@ pub type AssertionStatus {
   Pending
   Disputed {
     disputer: Address,
-    /// POSIX ms, upper bound of the disputing transaction.
+    /// POSIX ms, the upper bound of the disputing transaction.
     disputed_at: Int,
     /// Asset name of the DAO proposal NFT acting as the court, once bound.
     court: Option<AssetName>,
@@ -205,10 +221,12 @@ pub type AssertionSpend {
   /// Challenge a pending assertion before its liveness window ends.
   Dispute { output_index: Int }
   /// Bind the DAO proposal (by its NFT name) that will decide the dispute.
+  /// The proposal must be created in the same transaction.
   BindCourt { proposal: AssetName, output_index: Int }
   /// Pending and past liveness: the assertion stands and resolves the market.
   Finalize
-  /// The bound DAO proposal closed with a winner: it resolves the market.
+  /// The bound DAO proposal closed with a winner, which left a court
+  /// receipt: the ruling resolves the market.
   Rule
   /// The market was settled another way (or the window closed): return or
   /// forfeit bonds without touching the market.

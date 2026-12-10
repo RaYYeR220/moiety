@@ -88,6 +88,12 @@ pub const unit = 1_000_000
 
 pub const fee_bps = 200
 
+pub const bond = 50_000_000
+
+pub const liveness = 100_000
+
+pub const court_window = 300_000
+
 pub fn range(lower: Int, upper: Int) -> ValidityRange {
   interval.between(lower, upper)
 }
@@ -155,8 +161,10 @@ pub fn params() -> ProtocolParams {
     fee_bps,
     creation_fee: 5_000_000,
     treasury: treasury(),
-    min_bond: 50_000_000,
-    liveness: 100_000,
+    bond,
+    liveness,
+    court_window,
+    min_claim_window: 100_000,
   }
 }
 
@@ -188,6 +196,10 @@ pub fn terms(collateral: AssetClass, outcome: Option<Outcome>) -> MarketDatum {
     claim_deadline,
     resolver: VerificationKey(resolver_key),
     fee_bps,
+    treasury: treasury(),
+    bond,
+    liveness,
+    court_window,
     outcome,
   }
 }

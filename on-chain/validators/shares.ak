@@ -28,15 +28,7 @@ validator shares(
     tx: Transaction,
   ) {
     expect Some(datum) = datum
-    validate_vault(
-      market_policy,
-      settings_policy,
-      settings_token_name,
-      datum,
-      redeemer,
-      own_ref,
-      tx,
-    )
+    validate_vault(market_policy, datum, redeemer, own_ref, tx)
   }
 
   else(_) {

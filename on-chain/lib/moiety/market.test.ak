@@ -1,7 +1,7 @@
 //// Market NFT and resolution. Each attack is written as a transaction that
 //// must be refused.
 
-use cardano/address.{Script, VerificationKey}
+use cardano/address.{Address, Script, VerificationKey}
 use cardano/assets.{from_asset, from_lovelace}
 use cardano/transaction.{Input, Output, Transaction}
 use moiety/fixtures.{
@@ -431,5 +431,113 @@ test resolve_keeps_the_canonical_address() {
     YesWins,
     input,
     t,
+  )
+}
+
+// ## Snapshots of Settings and windows
+
+test create_fails_with_a_treasury_other_than_settings() fail {
+  create(
+    create_tx(
+      MarketDatum { ..fresh(), treasury: key_address(mallory_key) },
+      params(),
+    ),
+  )
+}
+
+test create_fails_with_a_bond_other_than_settings() fail {
+  create(create_tx(MarketDatum { ..fresh(), bond: 1 }, params()))
+}
+
+test create_fails_with_a_liveness_other_than_settings() fail {
+  create(create_tx(MarketDatum { ..fresh(), liveness: 1 }, params()))
+}
+
+test create_fails_with_a_court_window_other_than_settings() fail {
+  create(create_tx(MarketDatum { ..fresh(), court_window: 0 }, params()))
+}
+
+/// Settings values are sanity-checked whatever Settings says: a zero bond or a
+/// zero liveness would make resolution free or undisputable.
+test create_fails_when_settings_carry_a_zero_bond() fail {
+  let p = ProtocolParams { ..params(), bond: 0 }
+  create(create_tx(MarketDatum { ..fresh(), bond: 0 }, p))
+}
+
+test create_fails_when_settings_carry_a_zero_liveness() fail {
+  let p = ProtocolParams { ..params(), liveness: 0 }
+  create(create_tx(MarketDatum { ..fresh(), liveness: 0 }, p))
+}
+
+/// A resolve window too short for liveness plus a court is a market that can
+/// only ever end Invalid.
+test create_fails_when_the_resolve_window_cannot_fit_a_court() fail {
+  create(
+    create_tx(
+      MarketDatum {
+        ..fresh(),
+        resolve_deadline: close_time + fixtures.liveness + fixtures.court_window,
+      },
+      params(),
+    ),
+  )
+}
+
+test create_with_the_shortest_window_that_fits_a_court() {
+  create(
+    create_tx(
+      MarketDatum {
+        ..fresh(),
+        resolve_deadline: close_time + fixtures.liveness + fixtures.court_window + 1,
+      },
+      params(),
+    ),
+  )
+}
+
+/// Winners get at least the claim window before a sweep can start.
+test create_fails_with_a_short_claim_window() fail {
+  create(
+    create_tx(
+      MarketDatum { ..fresh(), claim_deadline: resolve_deadline + 1 },
+      params(),
+    ),
+  )
+}
+
+test create_fails_with_a_malformed_treasury() fail {
+  let broken = cardano_address_with_short_hash()
+  let p = ProtocolParams { ..params(), treasury: broken }
+  create(create_tx(MarketDatum { ..fresh(), treasury: broken }, p))
+}
+
+fn cardano_address_with_short_hash() -> Address {
+  Address { payment_credential: VerificationKey(#"00"), stake_credential: None }
+}
+
+// ## Genuine market UTxOs only
+
+test resolve_fails_for_a_utxo_without_the_market_nft() fail {
+  let (input, t) = resolve_tx(
+    fresh(),
+    YesWins,
+    [resolver_key],
+    close_time,
+    close_time + 10,
+  )
+  let fake = Input {
+    ..input,
+    output: Output { ..input.output, value: from_lovelace(2_000_000) },
+  }
+  expect [out] = t.outputs
+  resolve(
+    fresh(),
+    YesWins,
+    fake,
+    Transaction {
+      ..t,
+      inputs: [fake],
+      outputs: [Output { ..out, value: from_lovelace(2_000_000) }],
+    },
   )
 }

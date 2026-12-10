@@ -11,9 +11,9 @@
 //// minted or burned. Vault UTxOs only check that the policy runs for their
 //// market, so solvency is enforced in exactly one place.
 ////
-//// Exits never depend on Settings: burns, redemptions and refunds read only
-//// the market and the vaults. Settings is read only to refuse new shares
-//// while the protocol is paused, and to find the treasury for sweeps.
+//// Exits never depend on Settings: burns, redemptions, refunds and sweeps
+//// read only the market and the vaults. Settings is read only to refuse new
+//// shares while the protocol is paused.
 
 use aiken/collection/dict
 use aiken/collection/list
@@ -142,7 +142,12 @@ fn redeem(
     NoWins -> -no * terms.unit
     Invalid -> ( -yes - no ) * terms.unit / 2
   }
-  let fee = payout * terms.fee_bps / bps
+  // The fee applies to winning payouts only: on Invalid every share is
+  // refunded exactly half a unit, so a complete set is still worth one unit.
+  let fee = when outcome is {
+    Invalid -> 0
+    _ -> payout * terms.fee_bps / bps
+  }
   and {
     yes <= 0,
     no <= 0,
@@ -205,8 +210,6 @@ fn vault_outputs_holdings(
 /// Spending validator of a vault UTxO.
 pub fn validate_vault(
   market_policy: PolicyId,
-  settings_policy: PolicyId,
-  settings_token_name: AssetName,
   datum: VaultDatum,
   redeemer: VaultSpend,
   own_ref: OutputReference,
@@ -217,6 +220,9 @@ pub fn validate_vault(
     fn(input) { input.output_reference == own_ref },
   )
   expect Script(own_policy) = own_input.output.address.payment_credential
+  // Vault UTxOs carry their tag inline, which is the only form the policy
+  // counts; anything else at this address is not a vault and stays put.
+  expect InlineDatum(_) = own_input.output.datum
   when redeemer is {
     // The minting policy must run and account for this vault's market.
     Release -> {
@@ -224,11 +230,10 @@ pub fn validate_vault(
       expect Settle { markets }: SharesMint = raw
       list.has(markets, datum.market)
     }
-    // After the claim deadline everything left goes to the treasury, in a
-    // transaction that settles no shares at all.
+    // After the claim deadline everything left goes to the market's
+    // treasury, in a transaction that settles no shares at all.
     Sweep -> {
       let terms = find_market(tx.reference_inputs, market_policy, datum.market)
-      let params = read_params(tx, settings_policy, settings_token_name)
       let tag: Data = VaultDatum { market: datum.market }
       let swept = vault_inputs_holdings(
         inputs_at(tx.inputs, own_policy),
@@ -241,13 +246,13 @@ pub fn validate_vault(
         dict.is_empty(assets.tokens(tx.mint, own_policy)),
         paid_asset_with_tag(
           tx.outputs,
-          params.treasury,
+          terms.treasury,
           receipt,
           terms.collateral,
         ) >= swept.collateral,
         is_lovelace(terms.collateral) || paid_with_tag(
           tx.outputs,
-          params.treasury,
+          terms.treasury,
           receipt,
         ) >= swept.lovelace,
       }

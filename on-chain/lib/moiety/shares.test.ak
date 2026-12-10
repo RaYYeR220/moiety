@@ -79,12 +79,12 @@ fn resolved(outcome: Outcome) -> MarketDatum {
 
 /// The most a burn of (`yes`, `no`) shares may take out of the vaults.
 fn allowed(outcome: Outcome, yes: Int, no: Int) -> Int {
-  let payout = when outcome is {
-    YesWins -> yes * unit
-    NoWins -> no * unit
+  when outcome is {
+    YesWins -> yes * unit - yes * unit * fee_bps / 10000
+    NoWins -> no * unit - no * unit * fee_bps / 10000
+    // Refunds carry no fee: a complete set is still worth one unit.
     Invalid -> ( yes + no ) * unit / 2
   }
-  payout - payout * fee_bps / 10000
 }
 
 // ## Minting complete sets
@@ -255,7 +255,7 @@ test burn_complete_sets_before_close() {
   )
 }
 
-test burn_complete_sets_while_paused_and_without_settings() {
+test burn_complete_sets_without_a_settings_reference() {
   let t = settle_tx(
     open(),
     -2,
@@ -435,6 +435,36 @@ test timeout_fails_when_the_range_starts_before_the_deadline() fail {
   )
 }
 
+/// The same complete set is worth one unit before the deadline and after a
+/// timeout alike: refunds carry no fee.
+test a_complete_set_refunds_one_unit_after_a_timeout() {
+  settle(
+    settle_tx(
+      open(),
+      -3,
+      -3,
+      [ada_vault(0, 10 * unit)],
+      [ada_vault_out(7 * unit)],
+      resolve_deadline + 1,
+      resolve_deadline + 100,
+    ),
+  )
+}
+
+test invalid_refunds_cannot_exceed_half_a_unit() fail {
+  settle(
+    settle_tx(
+      resolved(Invalid),
+      -3,
+      -1,
+      [ada_vault(0, 10 * unit)],
+      [ada_vault_out(8 * unit - 1)],
+      close_time,
+      close_time + 10,
+    ),
+  )
+}
+
 // ## Two markets in one transaction
 
 fn two_market_tx(
@@ -571,8 +601,6 @@ fn settle_redeemer(markets: List<ByteArray>) -> Data {
 fn vault_spend(datum_market: ByteArray, redeemer, t: Transaction, index: Int) {
   validate_vault(
     market_policy,
-    settings_policy,
-    settings_name,
     VaultDatum { market: datum_market },
     redeemer,
     out_ref(3, index),
@@ -670,6 +698,47 @@ test sweep_fails_alongside_a_settlement() fail {
     market_id(),
     Sweep,
     Transaction { ..t, mint: shares_of(market_id(), -1, 0) },
+    0,
+  )
+}
+
+test a_vault_with_a_hashed_datum_is_not_a_vault() fail {
+  let input = ada_vault(0, 2 * unit)
+  let hashed = Input {
+    ..input,
+    output: Output {
+      ..input.output,
+      datum: transaction.DatumHash(
+        #"0000000000000000000000000000000000000000000000000000000000000000",
+      ),
+    },
+  }
+  let t = settle_tx(
+    open(),
+    -1,
+    -1,
+    [hashed],
+    [ada_vault_out(unit)],
+    0,
+    close_time,
+  )
+  vault_spend(
+    market_id(),
+    Release,
+    Transaction {
+      ..t,
+      redeemers: [Pair(Mint(shares_policy), settle_redeemer([market_id()]))],
+    },
+    0,
+  )
+}
+
+test sweep_pays_the_market_treasury_even_without_settings() {
+  let t = sweep_tx(5 * unit, claim_deadline + 1)
+  vault_spend(
+    market_id(),
+    Sweep,
+    Transaction { ..t, reference_inputs: [market_input(resolved(YesWins))] },
     0,
   )
 }
