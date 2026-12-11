@@ -1,6 +1,6 @@
 import { parseArgs } from "node:util";
 
-import type { BuiltTx, MeshWallet } from "@meshsdk/core";
+import { type BuiltTx, type MeshWallet, serializeRewardAddress } from "@meshsdk/core";
 
 import { hasBundledBlueprint } from "./blueprint.js";
 import { orderBook } from "./book.js";
@@ -25,7 +25,15 @@ import {
   type ProtocolParams,
   type Side,
 } from "./codec.js";
-import { type DaoConfig, findSeat, listVotes, pollLength, pollPhases, seatSeeds } from "./dao.js";
+import {
+  type DaoConfig,
+  findSeat,
+  listVotes,
+  pollLength,
+  pollPhases,
+  recoverResolutionReferences,
+  seatSeeds,
+} from "./dao.js";
 import { courtStatus, listAssertions } from "./resolver.js";
 import { checkDeployment, type Deployment, SCRIPT_NAMES } from "./deployment.js";
 import { listMarkets, marketPhase, minimumWindows, questionHash } from "./market.js";
@@ -225,71 +233,112 @@ async function deploy(values: Record<string, string | undefined>): Promise<void>
 
 async function deployCourt(values: Record<string, string | undefined>): Promise<void> {
   const { env, deployment, provider, network, wallet, moiety } = await session();
-  if (deployment.resolver) throw new Error("This deployment already has a court and a resolver");
   const devnet = env.networkName === "devnet";
-  const config: DaoConfig = {
-    thresholds: {
-      create: int(values.create ?? "1000", "--create"),
-      cosign: int(values.cosign ?? "1", "--cosign"),
-      accept: int(values.accept ?? "1000", "--accept"),
-      vote: int(values.vote ?? "1", "--vote"),
-      execute: int(values.execute ?? "1000", "--execute"),
-    },
-    timings: {
-      draftLength: seconds(values.draft, devnet ? 60 : 86_400, "--draft"),
-      votingLength: seconds(values.voting, devnet ? 60 : 172_800, "--voting"),
-      tallyLength: seconds(values.tally, devnet ? 60 : 86_400, "--tally"),
-    },
-  };
-  const settings = await moiety.settings();
-  const needed = pollLength(config.timings) + settings.params.liveness;
-  if (settings.params.courtWindow < needed) {
-    throw new Error(
-      `Moiety's court_window (${settings.params.courtWindow / 1000}s) is shorter than a poll plus a liveness ` +
-        `(${needed / 1000}s): raise it (pause/propose) or shorten the DAO phases.`,
-    );
-  }
   const path = deploymentPath(env.networkName);
   const input = { provider, network, wallet };
-  const launch = await buildCourtLaunch({
-    ...input,
-    deployment,
-    config,
-    applyDelay: seconds(values["apply-delay"], devnet ? 10 : 600, "--apply-delay"),
-    tokenMintableUntil: (await moiety.now()) + seconds(values["token-window"], devnet ? 3_600 : 86_400, "--token-window"),
-  });
-  console.log(`Launching the court's DAO Settings: ${await submit(provider, wallet, launch.built)}`);
-  let current = launch.deployment;
-  saveDeployment(current, path);
+  let current: Deployment;
+  if (deployment.resolver) {
+    // A court launched earlier whose later steps never finished (a refused or
+    // interrupted transaction): pick up where the record stops.
+    if (deployment.dao?.seat) throw new Error("This deployment already has a court, a resolver and a court seat");
+    console.log(`Resuming the court deployment recorded in ${path}`);
+    current = await recoverResolutionReferences(provider, deployment);
+    saveDeployment(current, path);
+  } else {
+    const config: DaoConfig = {
+      thresholds: {
+        create: int(values.create ?? "1000", "--create"),
+        cosign: int(values.cosign ?? "1", "--cosign"),
+        accept: int(values.accept ?? "1000", "--accept"),
+        vote: int(values.vote ?? "1", "--vote"),
+        execute: int(values.execute ?? "1000", "--execute"),
+      },
+      timings: {
+        draftLength: seconds(values.draft, devnet ? 60 : 86_400, "--draft"),
+        votingLength: seconds(values.voting, devnet ? 60 : 172_800, "--voting"),
+        tallyLength: seconds(values.tally, devnet ? 60 : 86_400, "--tally"),
+      },
+    };
+    const settings = await moiety.settings();
+    const needed = pollLength(config.timings) + settings.params.liveness;
+    if (settings.params.courtWindow < needed) {
+      throw new Error(
+        `Moiety's court_window (${settings.params.courtWindow / 1000}s) is shorter than a poll plus a liveness ` +
+          `(${needed / 1000}s): raise it (pause/propose) or shorten the DAO phases.`,
+      );
+    }
+    const launch = await buildCourtLaunch({
+      ...input,
+      deployment,
+      config,
+      applyDelay: seconds(values["apply-delay"], devnet ? 10 : 600, "--apply-delay"),
+      tokenMintableUntil: (await moiety.now()) + seconds(values["token-window"], devnet ? 3_600 : 86_400, "--token-window"),
+    });
+    console.log(`Launching the court's DAO Settings: ${await submit(provider, wallet, launch.built)}`);
+    current = launch.deployment;
+    saveDeployment(current, path);
+  }
   for (let next = await buildResolutionPublish({ ...input, deployment: current }); next; ) {
     console.log(`Publishing court reference scripts: ${await submit(provider, wallet, next.built)}`);
     current = next.deployment;
     saveDeployment(current, path);
     next = await buildResolutionPublish({ ...input, deployment: current });
   }
-  const registration = await buildResolutionRegistration({ ...input, deployment: current });
-  console.log(`Registering the resolver's and courts' stake credentials: ${await submit(provider, wallet, registration.built)}`);
-  current = registration.deployment;
-  saveDeployment(current, path);
+  const registered = await registeredWithdrawals(provider, current);
+  if (registered === "none") {
+    const registration = await buildResolutionRegistration({ ...input, deployment: current });
+    console.log(`Registering the resolver's and courts' stake credentials: ${await submit(provider, wallet, registration.built)}`);
+    current = registration.deployment;
+    saveDeployment(current, path);
+  } else if (registered === "some") {
+    throw new Error("Only some of the resolver's and courts' stake credentials are registered: register the rest by hand");
+  }
   const minted = int(values.mint ?? "1000000", "--mint");
   const address = await wallet.getChangeAddress();
-  if (minted > 0n) {
+  const t = current.dao!.token;
+  const held = quantityOfAll(await provider.fetchAddressUTxOs(address), t.policy + t.name);
+  if (minted > 0n && held === 0n) {
     const built = await buildCourtTokenMint({ ...input, deployment: current, recipients: [{ address, quantity: minted }] });
     console.log(`Minted ${fmt(minted)} demo court tokens to your wallet: ${await submit(provider, wallet, built)}`);
   }
-  const t = current.dao!.token;
   console.log(`Court deployed; recorded in ${path}`);
   console.log(`  court        yes ${current.court!.yesWins.hash} / no ${current.court!.noWins.hash} / invalid ${current.court!.invalid.hash}`);
   console.log(`  DAO          proposal ${current.dao!.proposal.hash}`);
   console.log(`  court token  ${t.policy}.${t.name} (demo token: mintable until ${when(t.mintableUntil)})`);
   if (values.seat === "0") {
     console.log("  no court seat (--seat 0): disputes need DAO stake of their own until `just open-seat`");
-  } else if (minted > 0n) {
+  } else if (minted > 0n || held > 0n) {
     const next = await connect(env, current);
     await openSeat(env, provider, wallet, next.moiety!, values.seat);
   } else {
     console.log("  next: just open-seat --seat <tokens>  (the court seat lets anyone dispute without DAO stake)");
   }
+}
+
+/** Sum of one asset over a set of UTxOs. */
+function quantityOfAll(utxos: { output: { amount: { unit: string; quantity: string }[] } }[], unit: string): bigint {
+  return utxos.reduce((t, u) => t + BigInt(u.output.amount.find((a) => a.unit === unit)?.quantity ?? "0"), 0n);
+}
+
+/**
+ * Whether the resolver's and the three courts' withdrawal scripts are
+ * registered: "all", "none" or "some". A provider that cannot find an account
+ * reports it as unregistered.
+ */
+async function registeredWithdrawals(provider: ChainProvider, deployment: Deployment): Promise<"all" | "none" | "some"> {
+  const hashes = [deployment.resolver!, deployment.court!.yesWins, deployment.court!.noWins, deployment.court!.invalid].map((s) => s.hash);
+  const states = await Promise.all(
+    hashes.map(async (hash) => {
+      const reward = serializeRewardAddress(hash, true, deployment.networkId as 0 | 1);
+      try {
+        return (await provider.fetchAccountInfo(reward)).active === true;
+      } catch {
+        return false;
+      }
+    }),
+  );
+  const count = states.filter(Boolean).length;
+  return count === 0 ? "none" : count === states.length ? "all" : "some";
 }
 
 /**
@@ -722,6 +771,12 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.message : err);
+  console.error(err instanceof Error ? err.message : typeof err === "string" ? err : JSON.stringify(err));
+  // MOIETY_DEBUG=1 prints where it failed.
+  if (process.env.MOIETY_DEBUG) {
+    console.error(err instanceof Error ? err.stack : new Error("trace").stack);
+    const cause = (err as { cause?: unknown })?.cause;
+    if (cause !== undefined) console.error("cause:", typeof cause === "string" ? cause : JSON.stringify(cause, null, 1).slice(0, 4000));
+  }
   process.exit(1);
 });

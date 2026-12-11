@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { config as loadDotenv } from "dotenv";
 import {
   BlockfrostProvider,
+  KoiosProvider,
+  type KoiosSupportedNetworks,
   customNetwork,
   MeshWallet,
   type NetworkInput,
@@ -31,12 +33,16 @@ const demeterUrl = (network: Network, apiKey: string) =>
 // connection seam), never by naming the tool that wrote it:
 //   • INDEXER_URL set → a local devnet: a YaciProvider on its
 //     Blockfrost-compatible API; its faucet (YACI_ADMIN_URL) funds wallets.
-//   • INDEXER_URL absent → Demeter's Blockfrost-compatible API (DEMETER_API_KEY).
-export type ChainProvider = BlockfrostProvider | YaciProvider;
+//   • INDEXER_URL absent → Demeter's Blockfrost-compatible API (DEMETER_API_KEY),
+//     else Blockfrost (BLOCKFROST_PROJECT_ID), else Koios (KOIOS_URL, with an
+//     optional KOIOS_TOKEN; the public tier needs none).
+export type ChainProvider = BlockfrostProvider | YaciProvider | KoiosProvider;
 
 export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
-  | { kind: "blockfrost"; url: string };
+  | { kind: "blockfrost"; url: string }
+  | { kind: "blockfrost-project"; projectId: string }
+  | { kind: "koios"; url: string; token?: string; network: Network };
 
 export type MoietyEnv = {
   network: Network;
@@ -73,8 +79,20 @@ export function loadEnv(envFiles = ["../.env", ".env.local", ".env"]): EnvResult
     provider = { kind: "yaci", url: indexerUrl, adminUrl: adminUrl || undefined };
   } else {
     const apiKey = (process.env.DEMETER_API_KEY ?? "").trim();
-    if (!apiKey) missing.push("DEMETER_API_KEY (or start a local devnet: INDEXER_URL)");
-    provider = { kind: "blockfrost", url: demeterUrl(network in NETWORK_IDS ? network : "preview", apiKey) };
+    const projectId = (process.env.BLOCKFROST_PROJECT_ID ?? "").trim();
+    const koiosUrl = (process.env.KOIOS_URL ?? "").trim();
+    const net = network in NETWORK_IDS ? network : "preview";
+    if (apiKey) {
+      provider = { kind: "blockfrost", url: demeterUrl(net, apiKey) };
+    } else if (projectId) {
+      provider = { kind: "blockfrost-project", projectId };
+    } else if (koiosUrl) {
+      const token = (process.env.KOIOS_TOKEN ?? "").trim();
+      provider = { kind: "koios", url: koiosUrl.replace(/\/+$/, ""), token: token || undefined, network: net };
+    } else {
+      missing.push("DEMETER_API_KEY, BLOCKFROST_PROJECT_ID or KOIOS_URL (or start a local devnet: INDEXER_URL)");
+      provider = { kind: "blockfrost", url: demeterUrl(net, "") };
+    }
   }
   if (missing.length > 0) return { ok: false, missing };
   const words = (process.env.MNEMONIC ?? "").trim();
@@ -90,10 +108,68 @@ export function loadEnv(envFiles = ["../.env", ".env.local", ".env"]): EnvResult
   };
 }
 
+type AxiosLike = ((config: unknown) => Promise<unknown>) & {
+  interceptors: {
+    request: { use(onFulfilled: (config: unknown) => Promise<unknown>): void };
+    response: { use(onFulfilled: undefined, onRejected: (error: unknown) => Promise<unknown>): void };
+  };
+};
+
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+/**
+ * Koios's public tier throttles bursts, and several Mesh Koios reads turn any
+ * HTTP error into an empty result. Space requests out and retry throttled or
+ * failed calls (re-sending the same submission bytes is safe), so a busy
+ * moment never reads as "no UTxOs".
+ */
+function hardenKoios(provider: KoiosProvider): KoiosProvider {
+  const axios = (provider as unknown as { _axiosInstance?: AxiosLike })._axiosInstance;
+  if (!axios) return provider;
+  let last = 0;
+  axios.interceptors.request.use(async (config) => {
+    const wait = last + 150 - Date.now();
+    last = Date.now() + Math.max(wait, 0);
+    if (wait > 0) await sleep(wait);
+    return config;
+  });
+  axios.interceptors.response.use(undefined, async (error) => {
+    const e = error as { response?: { status?: number; data?: unknown }; code?: string; config?: { retries?: number } };
+    const status = e.response?.status ?? 0;
+    // An instance whose submit API cannot reach its node answers 400 with
+    // TxCmdTxSubmitConnectionError: the transaction never reached a node.
+    const unreachedNode = status === 400 && JSON.stringify(e.response?.data ?? "").includes("TxSubmitConnectionError");
+    const transient =
+      [429, 500, 502, 503, 504].includes(status) || unreachedNode || e.code === "ECONNRESET" || e.code === "ETIMEDOUT";
+    if (!e.config || !transient) throw error;
+    e.config.retries = (e.config.retries ?? 0) + 1;
+    if (e.config.retries > 6) throw error;
+    await sleep(400 * 2 ** (e.config.retries - 1));
+    return axios(e.config);
+  });
+  return provider;
+}
+
 /** Construct the chain provider described by the environment. */
 export function createProvider(config: ProviderConfig): ChainProvider {
   if (config.kind === "yaci") {
     return config.adminUrl ? new YaciProvider(config.url, config.adminUrl) : new YaciProvider(config.url);
+  }
+  if (config.kind === "blockfrost-project") return new BlockfrostProvider(config.projectId);
+  if (config.kind === "koios") {
+    // Mesh's URL form always sends an Authorization header (even an empty
+    // one), which the public Koios tier refuses; its network form sends one
+    // only with a token. Use the network form for the public hosts.
+    const koiosNetwork: KoiosSupportedNetworks = config.network === "mainnet" ? "api" : config.network;
+    const publicHost = /^https:\/\/(api|preview|preprod)\.koios\.rest\/api\/v1$/.test(config.url);
+    if (publicHost) {
+      // No token: Mesh leaves the Authorization header out.
+      return hardenKoios(new KoiosProvider(koiosNetwork, config.token as string));
+    }
+    // A custom Koios host takes the URL form (Mesh sends a bearer token there).
+    return hardenKoios(
+      new (KoiosProvider as unknown as new (url: string, token?: string) => KoiosProvider)(config.url, config.token),
+    );
   }
   return new BlockfrostProvider(config.url);
 }
@@ -198,19 +274,25 @@ export async function waitForTx(
   timeoutMs = 180_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
+  // Koios answers from a pool of independently synced instances, so one
+  // sighting can be followed by a read from an instance a block behind (and a
+  // build that spends inputs already gone). There, ask for a few sightings in
+  // a row before moving on.
+  const sightings = provider instanceof KoiosProvider ? 3 : 1;
+  let seen = 0;
   while (Date.now() < deadline) {
+    let found = false;
     try {
-      if (
+      found =
         (await provider.fetchUTxOs(txHash)).length > 0 &&
         (address === undefined ||
-          (await provider.fetchAddressUTxOs(address)).some((u) => u.input.txHash === txHash))
-      ) {
-        return;
-      }
+          (await provider.fetchAddressUTxOs(address)).some((u) => u.input.txHash === txHash));
     } catch {
       // not indexed yet
     }
-    await wait(1000);
+    seen = found ? seen + 1 : 0;
+    if (seen >= sightings) return;
+    await wait(found ? 4000 : 1000);
   }
   throw new Error(`tx ${txHash} was not confirmed in time`);
 }

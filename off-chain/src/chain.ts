@@ -94,8 +94,12 @@ export const utf8Hex = (text: string): string =>
  * local clock can while the next block is pending.
  */
 export async function chainTime(fetcher: IFetcher): Promise<number> {
-  const block = await fetcher.get("blocks/latest");
-  return Number(block.time) * 1000;
+  // `fetchLatestBlock` is the provider-neutral call (Blockfrost, Yaci, Koios);
+  // fall back to the Blockfrost route for fetchers that lack it.
+  const block = fetcher.fetchLatestBlock ? await fetcher.fetchLatestBlock() : await fetcher.get("blocks/latest");
+  const time = Number(block.time);
+  // Block times come in seconds from every provider Mesh wraps; guard anyway.
+  return time > 1e12 ? time : time * 1000;
 }
 
 /** The payment key hash of an address, or throw. */

@@ -353,6 +353,23 @@ export function publishResolutionScriptsParts(deployment: Deployment, maxBytes =
   return batches;
 }
 
+/**
+ * The deployment with every unrecorded resolution script pointed at a
+ * reference UTxO already sitting at the reference holder: a publish that
+ * landed but was never written down (an interrupted deploy). Matching is by
+ * script hash, so only the exact compiled script counts.
+ */
+export async function recoverResolutionReferences(fetcher: IFetcher, deployment: Deployment): Promise<Deployment> {
+  const missing = resolutionEntries(deployment).filter(([, deployed]) => deployed.reference === null);
+  if (missing.length === 0) return deployment;
+  const held = await fetcher.fetchAddressUTxOs(deployment.referenceHolder.address);
+  const outputs = missing.flatMap(([key, deployed]) => {
+    const utxo = held.find((u) => u.output.scriptHash === deployed.hash);
+    return utxo ? [{ label: `reference:${key}`, txHash: utxo.input.txHash, outputIndex: utxo.input.outputIndex }] : [];
+  });
+  return withResolutionReferences(deployment, { txHash: "", outputs });
+}
+
 /** The deployment pointing at the reference scripts a publish transaction made. */
 export function withResolutionReferences(
   deployment: Deployment,
