@@ -26,6 +26,14 @@ Friction we hit while building Moiety with `cardano-init` (v0.6.1), ContractsLib
 11. **Telemetry is on by default.** `trix` collects anonymous usage data unless `trix telemetry off` is run first; we turned it off. An opt-in prompt on first run would be friendlier.
 12. **Templates with scripts are hard to test without a harness.** `trix check` and `trix build` validate our templates, but `trix test` scenarios cannot express the UTxO references and parameter-applied scripts a real protocol needs, so end-to-end coverage of script transactions needs a TypeScript harness like the library's own. A way to bind test inputs from earlier transactions in `trix test` would close the gap.
 
+## Reaching preprod
+
+13. **Two kinds of Demeter key look alike.** A project API key (`dmtr_apikey1…`) and a Blockfrost port key are both called "API key" in the console, but only the port key opens `https://{key}.cardano-preprod.blockfrost-m1.demeter.run`. With a project key every network and every service answers 401, with no hint about which key it expected. The cardano-init `.env` comments and the Developer Portal could name the port key explicitly.
+14. **Mesh's `KoiosProvider` URL constructor always sends `Authorization: Bearer undefined`** when no token is given, which the public Koios tier refuses with 403. Constructing it by network name (`new KoiosProvider("preprod")`) leaves the header out. Nothing in the error points at the header.
+15. **Mesh's Koios reads turn failures into empty results.** `fetchAddressUTxOs` returns `[]` on any HTTP error, so a throttled moment (Koios rate-limits bursts) reads as "this address holds nothing", and a deployment step can conclude that a script output does not exist. We added retries with backoff below Mesh.
+16. **Koios answers from instances at different tips.** A transaction seen on one request can be missing on the next, so building right after a confirmation sometimes spends inputs that are already gone, and the node refuses it. We now wait for several sightings in a row before building the next transaction. Mesh's confirmation helpers could do the same for Koios.
+17. **A Koios instance can lose its node.** One `submittx` answered HTTP 400 with `TxCmdTxSubmitConnectionError`: the transaction never reached a node. Mesh treats every 400 as a ledger refusal; retrying that case is safe.
+
 ## What worked well
 
 - `cardano-init --contracts-library` produced a project that built and passed its tests on the first try in WSL.
