@@ -627,7 +627,9 @@ async function txInfo(up: KoiosUpstream, deps: KoiosDeps, hash: string, inputs: 
       _withdrawals: false,
       _certs: false,
       _scripts: true,
-      _bytecode: false,
+      // Without bytecode Koios gives an inline datum as JSON only (its
+      // `bytes` null); the SDK decodes datums from their CBOR.
+      _bytecode: true,
     },
   });
   return tx ?? null;

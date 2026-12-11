@@ -348,6 +348,14 @@ describe("answering through Koios", () => {
     expect(seen[0].headers.authorization).toBe("Bearer t0ken");
   });
 
+  it("asks for a transaction's bytecode, so inline datums come with their CBOR", async () => {
+    // Koios leaves `inline_datum.bytes` null unless `_bytecode` is set.
+    const { deps, seen } = standIn(() => ({ status: 200, body: [] }));
+    await koiosAnswer(UP, "GET", `txs/${hash("3")}/utxos`, q(), null, deps);
+    expect(seen[0].url).toMatch(/\/tx_info$/);
+    expect(seen[0].body).toMatchObject({ _tx_hashes: [hash("3")], _scripts: true, _bytecode: true });
+  });
+
   it("answers 404 for a transaction Koios does not know", async () => {
     const { deps } = standIn(() => ({ status: 200, body: [] }));
     expect((await koiosAnswer(UP, "GET", `txs/${hash("2")}/utxos`, q(), null, deps)).status).toBe(404);
