@@ -5,7 +5,7 @@
 import { epochEnd, epochStart } from "../epochs";
 import type { GovAction, Governance } from "../types";
 
-const KOIOS = (process.env.KOIOS_URL ?? "").trim().replace(/\/+$/, "") || "https://api.koios.rest/api/v1";
+const KOIOS = (process.env.GOVERNANCE_KOIOS_URL ?? "").trim().replace(/\/+$/, "") || "https://api.koios.rest/api/v1";
 const IPFS_GATEWAY = (process.env.IPFS_GATEWAY ?? "").trim().replace(/\/+$/, "") || "https://gateway.pinata.cloud/ipfs";
 const TTL_MS = 10 * 60_000;
 

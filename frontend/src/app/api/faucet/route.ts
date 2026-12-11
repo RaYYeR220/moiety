@@ -6,6 +6,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { appNetwork, faucetLovelace, faucetMode, upstream } from "@/lib/server/config";
+import { koiosAxios } from "@/lib/server/koios";
 
 export const runtime = "nodejs";
 
@@ -32,8 +33,16 @@ async function sendWithWallet(address: string, lovelace: bigint): Promise<string
   const target = upstream();
   if (!target.ok) throw new Error(target.problem);
   const projectId = (process.env.BLOCKFROST_PROJECT_ID ?? "").trim();
-  const provider =
-    target.upstream.kind === "blockfrost" && projectId ? new BlockfrostProvider(projectId) : new BlockfrostProvider(target.upstream.base);
+  let provider: InstanceType<typeof BlockfrostProvider>;
+  if (target.upstream.kind === "koios") {
+    // The same Blockfrost-shaped provider, its requests answered from Koios in
+    // this process (as /api/chain answers the browser's).
+    provider = new BlockfrostProvider("/api/chain");
+    (provider as unknown as { _axiosInstance: unknown })._axiosInstance = koiosAxios(target.upstream);
+  } else {
+    provider =
+      target.upstream.kind === "blockfrost" && projectId ? new BlockfrostProvider(projectId) : new BlockfrostProvider(target.upstream.base);
+  }
   const words = (process.env.DEMO_FAUCET_MNEMONIC ?? "").trim().split(/\s+/);
   const wallet = new MeshWallet({ networkId: 0, fetcher: provider, submitter: provider, key: { type: "mnemonic", words } });
   await wallet.init();

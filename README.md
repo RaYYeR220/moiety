@@ -66,7 +66,7 @@ just test         # aiken check, off-chain unit tests, devnet end-to-end suites
 just frontend     # the app on http://localhost:3000, against preprod
 ```
 
-`just frontend` reads `frontend/.env.local` (copy [`frontend/.env.example`](frontend/.env.example)) and needs a preprod provider key: a [Demeter](https://demeter.run) key for its Blockfrost-compatible API, or a Blockfrost project id. The key stays on the app's server; the browser talks to `/api/chain`.
+`just frontend` reads `frontend/.env.local` (written from [`frontend/.env.example`](frontend/.env.example) on first run) and works out of the box with no credentials, through the public [Koios](https://koios.rest) API. A [Demeter](https://demeter.run) key for its Blockfrost-compatible API, or a Blockfrost project id, is optional and takes precedence. Any key stays on the app's server; the browser talks to `/api/chain`.
 
 The command-line client drives every action against the devnet or preprod: `just -f off-chain/Justfile --list`.
 

@@ -1,7 +1,8 @@
 # Frontend component (Next.js): part of moiety.
-# Runs against Cardano preprod by default. Configure `frontend/.env.local`
-# first (copy `.env.example`; a preprod provider key is required). The app
-# imports the Moiety SDK from ../off-chain, built on first use.
+# Runs against Cardano preprod by default, through the public Koios API: no
+# key needed. `frontend/.env.local` (made from `.env.example` on first run)
+# can name a Demeter key or Blockfrost project id instead. The app imports
+# the Moiety SDK from ../off-chain, built on first use.
 
 # Install dependencies when node_modules is missing or package.json changed.
 install:
@@ -13,7 +14,7 @@ sdk:
 
 # Start the app on http://localhost:3000 (set PORT to change it).
 dev: install sdk
-    @[ -f .env.local ] || { echo "frontend: create frontend/.env.local from .env.example (a preprod provider key is required)"; exit 1; }
+    @[ -f .env.local ] || { cp .env.example .env.local && echo "frontend: wrote frontend/.env.local from .env.example (preprod through the public Koios API)"; }
     npm run dev
 
 # Production build.

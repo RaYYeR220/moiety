@@ -30,9 +30,19 @@ export function appNetwork(): AppNetwork {
   return "preprod";
 }
 
-export type Upstream = { base: string; headers: Record<string, string>; kind: "yaci" | "demeter" | "blockfrost" };
+export type Upstream = { base: string; headers: Record<string, string>; kind: "yaci" | "demeter" | "blockfrost" | "koios" };
 
-/** Where /api/chain forwards to, or why it cannot. */
+// The public Koios hosts, by the network they serve.
+const KOIOS_HOSTS: Record<string, AppNetwork> = { api: "mainnet", preprod: "preprod", preview: "preview" };
+
+/**
+ * Where /api/chain forwards to, or why it cannot. On a devnet: the Yaci Store
+ * API (INDEXER_URL). On a public network, the first one set of: Demeter's
+ * Blockfrost-compatible API (DEMETER_API_KEY), Blockfrost
+ * (BLOCKFROST_PROJECT_ID), Koios (KOIOS_URL, with an optional KOIOS_TOKEN;
+ * the public tier needs none), which the route answers through
+ * `lib/server/koios.ts`.
+ */
 export function upstream(): { ok: true; upstream: Upstream } | { ok: false; problem: string } {
   const network = appNetwork();
   const indexer = env("INDEXER_URL");
@@ -54,7 +64,22 @@ export function upstream(): { ok: true; upstream: Upstream } | { ok: false; prob
       upstream: { base: `https://cardano-${network}.blockfrost.io/api/v0`, headers: { project_id: blockfrost }, kind: "blockfrost" },
     };
   }
-  return { ok: false, problem: "No provider key: set DEMETER_API_KEY or BLOCKFROST_PROJECT_ID in frontend/.env.local" };
+  const koios = env("KOIOS_URL").replace(/\/+$/, "");
+  if (koios) {
+    const host = /^https:\/\/(api|preprod|preview)\.koios\.rest\b/.exec(koios)?.[1];
+    if (host && KOIOS_HOSTS[host] !== network) {
+      return { ok: false, problem: `KOIOS_URL serves ${KOIOS_HOSTS[host]} but CARDANO_NETWORK is ${network}` };
+    }
+    const token = env("KOIOS_TOKEN");
+    return {
+      ok: true,
+      upstream: { base: koios, headers: token ? { authorization: `Bearer ${token}` } : {}, kind: "koios" },
+    };
+  }
+  return {
+    ok: false,
+    problem: `No chain provider: set KOIOS_URL (https://${network === "mainnet" ? "api" : network}.koios.rest/api/v1, no key needed), DEMETER_API_KEY or BLOCKFROST_PROJECT_ID in frontend/.env.local`,
+  };
 }
 
 /** The deployment record for the configured network, or why there is none. */

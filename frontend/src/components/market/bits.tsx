@@ -52,7 +52,7 @@ export function ChainGate({ children }: { children: ReactNode }) {
     return (
       <div className="notice bad">
         <div>
-          <b>The chain is not connected.</b> {config.providerProblem}. The server holds the provider key; see frontend/.env.example.
+          <b>The chain is not connected.</b> {config.providerProblem}. The provider is set on the server; see frontend/.env.example.
         </div>
       </div>
     );

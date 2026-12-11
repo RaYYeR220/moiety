@@ -2,7 +2,8 @@
 // in the Blockfrost API shape (Mesh's BlockfrostProvider pointed at this
 // route); the route adds the provider key and forwards the call, so the key
 // never reaches the browser. With CARDANO_NETWORK=devnet it forwards to the
-// local Yaci Store (INDEXER_URL) instead.
+// local Yaci Store (INDEXER_URL) instead. With no key at all it answers from
+// Koios (KOIOS_URL), translating each request (lib/server/koios.ts).
 //
 // Only the endpoints the app and the Moiety SDK use are forwarded: Mesh's
 // BlockfrostProvider (UTxOs by address and by asset, transaction UTxOs, the
@@ -13,6 +14,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { upstream } from "@/lib/server/config";
+import { koiosAnswer } from "@/lib/server/koios";
 
 const HEX = "[a-f0-9]";
 const BECH32 = "[a-z0-9_]+";
@@ -107,7 +109,7 @@ async function forward(req: NextRequest, segments: string[]): Promise<NextRespon
     }
   }
 
-  const { base, headers: auth } = target.upstream;
+  const { base, headers: auth, kind } = target.upstream;
   const headers: Record<string, string> = { ...auth };
   const contentType = req.headers.get("content-type");
   if (contentType) headers["content-type"] = contentType;
@@ -116,7 +118,10 @@ async function forward(req: NextRequest, segments: string[]): Promise<NextRespon
 
   let res: Response;
   try {
-    res = await fetch(`${base}/${path}${search}`, init);
+    res =
+      kind === "koios"
+        ? await koiosAnswer(target.upstream, req.method, path, query, init.body ? new Uint8Array(init.body as Buffer) : null)
+        : await fetch(`${base}/${path}${search}`, init);
   } catch (error) {
     return NextResponse.json({ error: `Provider unreachable: ${(error as Error).message}` }, { status: 502 });
   }
