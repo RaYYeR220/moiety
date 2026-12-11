@@ -70,7 +70,7 @@ just frontend     # the app on http://localhost:3000, against preprod
 
 `just frontend` reads `frontend/.env.local` (written from [`frontend/.env.example`](frontend/.env.example) on first run) and works out of the box with no credentials, through the public [Koios](https://koios.rest) API. A [Demeter](https://demeter.run) key for its Blockfrost-compatible API, or a Blockfrost project id, is optional and takes precedence. Any key stays on the app's server; the browser talks to `/api/chain`.
 
-The command-line client drives every action against the devnet or preprod: `just -f off-chain/Justfile --list`.
+The command-line client drives every action against the devnet or preprod: `just -f off-chain/Justfile --list`. It includes a keeper anyone can run, `just -f off-chain/Justfile keeper --watch 60`, which matches every crossing YES/NO bid pair by minting fresh pairs and keeps the spread (`--dry` lists the pairs without submitting).
 
 ## Preprod deployment
 
