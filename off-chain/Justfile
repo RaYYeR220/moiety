@@ -13,8 +13,9 @@
 # either package.
 #
 # Every command below submits to the local devnet when INDEXER_URL is set in
-# ../.env (`just -f ../devnet/Justfile dev`), else to Demeter for
-# CARDANO_NETWORK (needs DEMETER_API_KEY). MNEMONIC (in .env.local) signs; on a
+# ../.env (`just -f ../devnet/Justfile dev`), else to CARDANO_NETWORK through
+# the first provider .env.local names: DEMETER_API_KEY, BLOCKFROST_PROJECT_ID
+# or KOIOS_URL (see .env.example). MNEMONIC (in .env.local) signs; on a
 # devnet the wallet is funded from the faucet. The deployment is recorded in
 # ../deployments/<devnet|network>.json. Times are seconds from now.
 
@@ -49,6 +50,11 @@ status *args: _install
 # Launch Settings and publish the validators as reference scripts.
 deploy *args: _install
     @npm run --silent start -- deploy "$@"
+
+# [record]: the deployment record as Markdown tables with explorer links
+# (default ../deployments/preprod.json); the README's deployment section.
+deployment-table *args:
+    @node scripts/deployment-table.mjs "$@"
 
 # Propose and apply paused = true (waits out the apply delay).
 pause: _install
