@@ -33,8 +33,18 @@ test-integration:
     @echo '{{BOLD + CYAN}}▶ devnet · integration test · Yaci DevKit{{NORMAL}}'
     @just -f devnet/Justfile test
 
+# --- Tx3 templates ---
+build-tx3:
+    @echo '{{BOLD + CYAN}}▶ tx3 · checking templates · trix{{NORMAL}}'
+    @just -f tx3/Justfile build
+
+# --- Frontend (Next.js) ---
+# Start the app on http://localhost:3000 against preprod (fill frontend/.env.local first).
+frontend:
+    @just -f frontend/Justfile dev
+
 # --- Aggregate tasks ---
-build: build-on-chain build-off-chain
+build: build-on-chain build-off-chain build-tx3
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'
 
 # Build the blueprint first (consumers read ../blueprint/plutus.json), then run

@@ -1,20 +1,30 @@
-# Frontend component (Next.js) — part of moiety.
-# Runs against Cardano preprod. Configure `frontend/.env.local` first
-# (copy `.env.example`; it needs a preprod provider key).
+# Frontend component (Next.js): part of moiety.
+# Runs against Cardano preprod by default. Configure `frontend/.env.local`
+# first (copy `.env.example`; a preprod provider key is required). The app
+# imports the Moiety SDK from ../off-chain, built on first use.
 
-# Install dependencies (once).
+# Install dependencies when node_modules is missing or package.json changed.
 install:
-    @[ -d node_modules ] || npm install --no-audit --no-fund
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-audit --no-fund --loglevel=error; fi
 
-# Start the app on http://localhost:3000 (PORT overrides).
-dev: install
+# Build the SDK (../off-chain/dist) when it has not been built yet.
+sdk:
+    @[ -f ../off-chain/dist/index.js ] || just -f ../off-chain/Justfile build
+
+# Start the app on http://localhost:3000 (set PORT to change it).
+dev: install sdk
     @[ -f .env.local ] || { echo "frontend: create frontend/.env.local from .env.example (a preprod provider key is required)"; exit 1; }
     npm run dev
 
-build: install
+# Production build.
+build: install sdk
     npm run build
 
-test: install
+# Serve the production build.
+start: build
+    npm run start
+
+test: install sdk
     npm run typecheck
     npm run test
 

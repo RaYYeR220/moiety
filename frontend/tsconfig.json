@@ -25,6 +25,12 @@
     "paths": {
       "@/*": [
         "./src/*"
+      ],
+      "@meshsdk/core": [
+        "./node_modules/@meshsdk/core"
+      ],
+      "@meshsdk/core-cst": [
+        "./node_modules/@meshsdk/core-cst"
       ]
     }
   },
