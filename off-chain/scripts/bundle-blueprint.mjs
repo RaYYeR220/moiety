@@ -3,14 +3,20 @@
 // package from a frontend or backend don't have to supply plutus.json.
 //
 // Runs automatically before build/test/start (npm "pre" hooks). Reads
-// ../blueprint/plutus.json if present; otherwise emits a null placeholder so
+// ../blueprint/plutus.json, else ../on-chain/plutus.json; otherwise emits a null placeholder so
 // the sources still type-check before the on-chain component has been built.
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const blueprintPath = resolve(here, "..", "..", "blueprint", "plutus.json");
+// The build copies the blueprint to ../blueprint/plutus.json; a fresh checkout
+// that has not run the on-chain build yet uses the committed on-chain copy.
+const candidates = [
+  resolve(here, "..", "..", "blueprint", "plutus.json"),
+  resolve(here, "..", "..", "on-chain", "plutus.json"),
+];
+const blueprintPath = candidates.find((path) => existsSync(path)) ?? candidates[0];
 const outPath = resolve(here, "..", "src", "blueprint.generated.ts");
 
 const header =
