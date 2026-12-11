@@ -50,7 +50,7 @@ Logic lives in `on-chain/lib/moiety/*.ak`; `on-chain/validators/*.ak` are thin w
 
 ## Security
 
-- **222 on-chain tests** (`aiken check`): 217 unit tests and 5 property tests (100 runs each). Negative tests are attacks written as transactions the validators must refuse: double satisfaction across orders, vaults and markets; the wrong end of the validity window; dust and franken addresses; datum hijacking; position fabrication; resolution/refund races; Settings tampering; the withdraw-0 caution (a second market riding on one authorization); stale fills; court poll reuse, late polls and ruling omission.
+- **234 on-chain tests** (`aiken check`): 229 unit tests and 5 property tests (100 runs each). Negative tests are attacks written as transactions the validators must refuse: double satisfaction across orders, vaults and markets; the wrong end of the validity window; dust and franken addresses; datum hijacking; position fabrication; resolution/refund races; Settings tampering; the withdraw-0 caution (a second market riding on one authorization); stale fills; court poll reuse, late polls and ruling omission.
 - **Two independent review rounds.** Every finding was fixed and kept as a regression test (`audit_*` in `on-chain/lib/moiety/*.test.ak`).
 - **Exits never depend on Settings.** Burns, redemptions, refunds, fills, cancels, assertions, disputes and sweeps never read it.
 - **Devnet end to end.** `just test` runs the full lifecycle on a Yaci devnet, including transactions the node must refuse.
