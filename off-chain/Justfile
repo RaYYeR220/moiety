@@ -56,6 +56,11 @@ deploy *args: _install
 deployment-table *args:
     @node scripts/deployment-table.mjs "$@"
 
+# [--watch <s>]: match every crossing YES/NO bid pair on every open market,
+# keeping the spread; with --watch, keep doing it every <s> seconds.
+keeper *args: _install
+    @npm run --silent start -- match-all "$@"
+
 # Propose and apply paused = true (waits out the apply delay).
 pause: _install
     @npm run --silent start -- pause

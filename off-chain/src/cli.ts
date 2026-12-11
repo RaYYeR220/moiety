@@ -97,6 +97,9 @@ const USAGE = `usage: moiety <command> [arguments] [options]
   fill <txHash#index> <quantity>           fill (part of) an order
   cancel <txHash#index>                    cancel your order
   match <yesBid> <noBid> <quantity>        mint-match a YES bid with a NO bid
+  match-all [--watch <s>] [--dry]          keeper: match every crossing YES/NO bid pair on
+                                           every open market and keep the spread (again
+                                           every <s> seconds with --watch; --dry lists them)
   resolve <market> <yes|no|invalid>        record the outcome (resolver key)
   redeem <market> [--yes N] [--no N]       redeem shares of a settled market (default: all)
   sweep <market>                           after the claim deadline, vaults to the treasury
@@ -556,6 +559,8 @@ async function main(): Promise<void> {
       "claim-window": { type: "string" },
       resolver: { type: "string" },
       expires: { type: "string" },
+      watch: { type: "string" },
+      dry: { type: "boolean" },
       yes: { type: "string" },
       no: { type: "string" },
       help: { type: "boolean", short: "h" },
@@ -696,6 +701,33 @@ async function main(): Promise<void> {
         console.log(`  ${label} continues at ${refString(out)}`);
       }
       return;
+    }
+    case "match-all": {
+      const { provider, wallet, moiety } = await session();
+      const every = values.watch ? seconds(values.watch, 0, "--watch") : 0;
+      for (;;) {
+        const found = await moiety.crossings();
+        if (found.length === 0) console.log(`${new Date().toISOString()} no crossing bids`);
+        for (const c of found) {
+          if (values.dry) {
+            console.log(
+              `Crossing on ${c.market}: YES bid ${refString(c.yes.ref)} + NO bid ${refString(c.no.ref)}, ` +
+                `${c.quantity} set(s), surplus ${fmt(c.surplus)}`,
+            );
+            continue;
+          }
+          try {
+            const built = await moiety.matchBids(c.yes.ref, c.no.ref, c.quantity);
+            const txHash = await submit(provider, wallet, built);
+            console.log(`Matched ${c.quantity} set(s) on ${c.market}, keeping ${fmt(c.surplus)}: ${txHash}`);
+          } catch (err) {
+            // Another keeper may have taken the pair first; the next pass sees the new book.
+            console.log(`Not matched on ${c.market}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (every <= 0) return;
+        await new Promise((done) => setTimeout(done, every));
+      }
     }
     case "resolve": {
       const [market, outcome] = args;

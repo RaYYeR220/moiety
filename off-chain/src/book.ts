@@ -134,6 +134,47 @@ export async function orderBook(
   };
 }
 
+/** A YES bid and a NO bid that pay at least one unit together: a mint-match. */
+export type Crossing = {
+  market: string;
+  yes: OrderRef;
+  no: OrderRef;
+  /** Complete sets the two bids can take: the smaller of what each can pay for. */
+  quantity: bigint;
+  /** What the matcher keeps: (yes price + no price − unit) × quantity. */
+  surplus: bigint;
+};
+
+/**
+ * The mint-match each open market offers at `now`: its best YES bid against
+ * its best NO bid, when their prices add up to one unit or more. One per
+ * market, since a match changes both bids; run again after it lands.
+ * Expired bids, empty bids and bids priced in another asset are skipped.
+ */
+export function crossings(markets: readonly MarketRef[], orders: readonly OrderRef[], now: number): Crossing[] {
+  const found: Crossing[] = [];
+  for (const market of markets) {
+    const d = market.datum;
+    if (d.outcome !== null || now >= d.closeTime) continue;
+    const bids = orders.filter(
+      (o) =>
+        o.datum.market === market.id &&
+        o.datum.kind === "Bid" &&
+        o.datum.expires > now &&
+        o.available > 0n &&
+        unitOf(o.datum.collateral) === unitOf(d.collateral),
+    );
+    const best = (side: Side) =>
+      bids.filter((o) => o.datum.side === side).reduce<OrderRef | null>((top, o) => (top === null || o.datum.price > top.datum.price ? o : top), null);
+    const yes = best("Yes");
+    const no = best("No");
+    if (yes === null || no === null || yes.datum.price + no.datum.price < d.unit) continue;
+    const quantity = yes.available < no.available ? yes.available : no.available;
+    found.push({ market: market.id, yes, no, quantity, surplus: (yes.datum.price + no.datum.price - d.unit) * quantity });
+  }
+  return found;
+}
+
 /** One order by out ref, or null. */
 export async function getOrder(fetcher: IFetcher, deployment: Deployment, ref: OutRef): Promise<OrderRef | null> {
   const utxos = await fetcher.fetchUTxOs(ref.txHash, ref.outputIndex);

@@ -12,7 +12,19 @@ import {
   type UTxO,
 } from "@meshsdk/core";
 
-import { type OrderBook, type OrderRef, cancelOrderParts, fillOrderParts, getOrder, listOrders, matchBidsParts, orderBook, placeOrderParts } from "./book.js";
+import {
+  type Crossing,
+  type OrderBook,
+  type OrderRef,
+  cancelOrderParts,
+  crossings,
+  fillOrderParts,
+  getOrder,
+  listOrders,
+  matchBidsParts,
+  orderBook,
+  placeOrderParts,
+} from "./book.js";
 import { chainTime, DEFAULT_COINS_PER_UTXO_SIZE, paymentKeyHash } from "./chain.js";
 import type { Credential, OrderKind, OutRef, Outcome, ProtocolParams, Side } from "./codec.js";
 import {
@@ -367,6 +379,12 @@ export class Moiety {
 
   orders(): Promise<OrderRef[]> {
     return listOrders(this.provider, this.deployment);
+  }
+
+  /** The mint-matches the books offer now: one per open market (see `crossings`). */
+  async crossings(): Promise<Crossing[]> {
+    const [markets, orders, now] = await Promise.all([this.markets(), this.orders(), this.now()]);
+    return crossings(markets, orders, now);
   }
 
   /** An order by out ref; throws when it is not (or no longer) on the book. */
