@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "question": "Will DReps ratify 2,317,500 ₳ for Mithril's continuous development and maintenance before it expires?",
+  "rules": "YES if Koios proposal_list reports a ratified_epoch for gov_action1pkdqx3znue3fhmys936p23ftm4j5yhglkvcedk76r5nt9zl6092sqvsveqr (tx 0d9a034453e6629bec902c7415452bdd65425d1fb33196dbda1d26b28bfa7955#0) on Cardano mainnet. NO if it reports an expired_epoch or a dropped_epoch and no ratified_epoch. Invalid if it reports neither by the resolve deadline.",
+  "source": {
+    "kind": "cardano-governance-action",
+    "network": "mainnet",
+    "id": "gov_action1pkdqx3znue3fhmys936p23ftm4j5yhglkvcedk76r5nt9zl6092sqvsveqr",
+    "tx": "0d9a034453e6629bec902c7415452bdd65425d1fb33196dbda1d26b28bfa7955",
+    "index": 0,
+    "type": "TreasuryWithdrawals",
+    "expiresEpoch": 677
+  }
+}

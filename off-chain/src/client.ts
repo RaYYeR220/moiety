@@ -2,6 +2,7 @@ import {
   type BuiltTx,
   type IFetcher,
   type ISubmitter,
+  message,
   networkConfig,
   type NetworkInput,
   type PartEntry,
@@ -406,7 +407,13 @@ export class Moiety {
     return { from, until: from + this.ttlMs };
   }
 
-  async createMarket(terms: MarketTerms): Promise<{ built: BuiltTx; marketId: string }> {
+  /**
+   * Create a market. With `document`, the question document's text is
+   * published in the same transaction as a CIP-20 message (metadata label
+   * 674), so anyone can read it back from chain and check it against
+   * `terms.question`.
+   */
+  async createMarket(terms: MarketTerms, opts: { document?: string } = {}): Promise<{ built: BuiltTx; marketId: string }> {
     const [settings, { utxos }, cpus, { until }] = await Promise.all([
       this.settings(),
       payerUtxos(this.builder, this.wallet),
@@ -422,7 +429,9 @@ export class Moiety {
       validUntil: until,
       coinsPerUtxoSize: cpus,
     });
-    const built = await this.build(parts);
+    const built = await this.build(
+      opts.document === undefined ? parts : [...parts, message({ label: "question", text: opts.document })],
+    );
     return { built, marketId: marketIdFromSeed(seed.input) };
   }
 

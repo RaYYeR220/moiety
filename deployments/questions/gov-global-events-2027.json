@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "question": "Will DReps ratify Cardano Global Events 2027 (24,995,775 ₳ from the treasury) before it expires?",
+  "rules": "YES if Koios proposal_list reports a ratified_epoch for gov_action18q2lm853dj8aavxlme2ksc85vq9amxqlzxnkkzlmdvcwm7d9a9rsq0uj9yz (tx 3815fd9e916c8fdeb0dfde556860f4600bdd981f11a76b0bfb6b30edf9a5e947#0) on Cardano mainnet. NO if it reports an expired_epoch or a dropped_epoch and no ratified_epoch. Invalid if it reports neither by the resolve deadline.",
+  "source": {
+    "kind": "cardano-governance-action",
+    "network": "mainnet",
+    "id": "gov_action18q2lm853dj8aavxlme2ksc85vq9amxqlzxnkkzlmdvcwm7d9a9rsq0uj9yz",
+    "tx": "3815fd9e916c8fdeb0dfde556860f4600bdd981f11a76b0bfb6b30edf9a5e947",
+    "index": 0,
+    "type": "TreasuryWithdrawals",
+    "expiresEpoch": 675
+  }
+}

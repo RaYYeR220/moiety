@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "question": "Will DReps ratify Mesh SDK Maintenance 2026 (600,000 ₳ from the treasury) before it expires?",
+  "rules": "YES if Koios proposal_list reports a ratified_epoch for gov_action1ddqf0puqav2lg3uxx2dnnj287hlnw93yvnkyj37ul764myfe4hrsq7exfux (tx 6b40978780eb15f44786329b39c947f5ff37162464ec4947dcffb55d9139adc7#0) on Cardano mainnet. NO if it reports an expired_epoch or a dropped_epoch and no ratified_epoch. Invalid if it reports neither by the resolve deadline.",
+  "source": {
+    "kind": "cardano-governance-action",
+    "network": "mainnet",
+    "id": "gov_action1ddqf0puqav2lg3uxx2dnnj287hlnw93yvnkyj37ul764myfe4hrsq7exfux",
+    "tx": "6b40978780eb15f44786329b39c947f5ff37162464ec4947dcffb55d9139adc7",
+    "index": 0,
+    "type": "TreasuryWithdrawals",
+    "expiresEpoch": 675
+  }
+}

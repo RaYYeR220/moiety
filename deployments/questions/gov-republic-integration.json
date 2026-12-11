@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "question": "Will DReps ratify Republic Integration (3,120,000 ₳ from the treasury) before it expires?",
+  "rules": "YES if Koios proposal_list reports a ratified_epoch for gov_action1kqzhzfzw6fmmxm9p3fdehllmslsf36qrvqx3n8483pw0crgl0umsq4zkrnt (tx b00571244ed277b36ca18a5b9bfffb87e098e803600d199ea7885cfc0d1f7f37#0) on Cardano mainnet. NO if it reports an expired_epoch or a dropped_epoch and no ratified_epoch. Invalid if it reports neither by the resolve deadline.",
+  "source": {
+    "kind": "cardano-governance-action",
+    "network": "mainnet",
+    "id": "gov_action1kqzhzfzw6fmmxm9p3fdehllmslsf36qrvqx3n8483pw0crgl0umsq4zkrnt",
+    "tx": "b00571244ed277b36ca18a5b9bfffb87e098e803600d199ea7885cfc0d1f7f37",
+    "index": 0,
+    "type": "TreasuryWithdrawals",
+    "expiresEpoch": 677
+  }
+}

@@ -76,6 +76,32 @@ export function marketIdFromSeed(seed: OutRef): string {
 export const questionHash = (text: string): string => blake2b256(utf8Hex(text));
 
 /**
+ * A question document's canonical text: JSON with keys sorted at every level
+ * and no insignificant whitespace (spec/market.md), the text that is hashed
+ * and published.
+ */
+export function canonicalJson(value: unknown): string {
+  const walk = (v: unknown): unknown => {
+    if (v === null || typeof v === "string" || typeof v === "boolean") return v;
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) throw new Error("Numbers in a question document must be finite");
+      return v;
+    }
+    if (Array.isArray(v)) return v.map(walk);
+    if (typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(v as object).sort()) {
+        const item = (v as Record<string, unknown>)[key];
+        if (item !== undefined) out[key] = walk(item);
+      }
+      return out;
+    }
+    throw new Error(`Not JSON: ${typeof v}`);
+  };
+  return JSON.stringify(walk(value));
+}
+
+/**
  * Phase at time `now`: open (minting allowed) until `closeTime`, closed until
  * resolved or past `resolveDeadline` (then expired: Invalid).
  */

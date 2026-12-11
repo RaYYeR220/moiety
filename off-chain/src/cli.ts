@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 import { type BuiltTx, type MeshWallet, serializeRewardAddress } from "@meshsdk/core";
@@ -36,7 +37,7 @@ import {
 } from "./dao.js";
 import { courtStatus, listAssertions } from "./resolver.js";
 import { checkDeployment, type Deployment, SCRIPT_NAMES } from "./deployment.js";
-import { listMarkets, marketPhase, minimumWindows, questionHash } from "./market.js";
+import { canonicalJson, listMarkets, marketPhase, minimumWindows, questionHash } from "./market.js";
 import {
   type ChainProvider,
   connect,
@@ -80,10 +81,14 @@ const USAGE = `usage: moiety <command> [arguments] [options]
                                            owned by the resolver that opens the poll of any
                                            dispute (default: the create/accept threshold)
   pause | unpause                          propose and apply the pause flag
-  create-market --question <text> [--unit 2000000] [--collateral lovelace|<policy>.<name>]
-         [--close 3600] [--resolve-window <s>] [--claim-window <s>]
+  create-market --question <text> | --doc <question.json>
+         [--unit 2000000] [--collateral lovelace|<policy>.<name>]
+         [--close 3600 | --close-at <ISO time>] [--resolve-window <s>] [--claim-window <s>]
          [--resolver <keyhash>|optimistic] windows default to what Settings requires, at
-                                           least 1 day to resolve and 30 days to claim
+                                           least 1 day to resolve and 30 days to claim;
+                                           --doc publishes the question document (its
+                                           "closes" set to the close time) in the
+                                           creation tx (CIP-20, label 674)
   mint <market> <sets>                     mint complete sets
   burn <market> <sets>                     burn complete sets of an open market
   place-order <market> <yes|no> <bid|ask> <quantity> <price> [--expires <s>]
@@ -542,6 +547,8 @@ async function main(): Promise<void> {
       seat: { type: "string" },
       own: { type: "boolean" },
       question: { type: "string" },
+      doc: { type: "string" },
+      "close-at": { type: "string" },
       unit: { type: "string" },
       collateral: { type: "string" },
       close: { type: "string" },
@@ -583,11 +590,20 @@ async function main(): Promise<void> {
     case "unpause":
       return setPaused(false);
     case "create-market": {
-      if (!values.question) throw new Error("create-market needs --question <text>");
+      if (!values.question && !values.doc) throw new Error("create-market needs --question <text> or --doc <question.json>");
       const { provider, wallet, moiety } = await session();
       const [now, settings] = await Promise.all([moiety.now(), moiety.settings()]);
       const least = minimumWindows(settings.params);
-      const closeTime = now + seconds(values.close, 3600, "--close");
+      let closeTime = now + seconds(values.close, 3600, "--close");
+      if (values["close-at"]) {
+        closeTime = Date.parse(values["close-at"]);
+        if (!Number.isFinite(closeTime) || closeTime <= now) throw new Error("--close-at must be an ISO time in the future");
+      }
+      // The published document names the market's own close time.
+      const document = values.doc
+        ? canonicalJson({ ...JSON.parse(readFileSync(values.doc, "utf8")), closes: new Date(closeTime).toISOString() })
+        : undefined;
+      const questionText = document ?? values.question!;
       const resolveWindow = values["resolve-window"]
         ? seconds(values["resolve-window"], 0, "--resolve-window")
         : Math.max(86_400_000, least.resolve + 3_600_000);
@@ -603,17 +619,21 @@ async function main(): Promise<void> {
       } else {
         resolver = values.resolver ? { kind: "key", hash: values.resolver } : await moiety.keyCredential();
       }
-      const { built, marketId } = await moiety.createMarket({
-        question: questionHash(values.question),
+      const { built, marketId } = await moiety.createMarket(
+        {
+        question: questionHash(questionText),
         collateral: parseAsset(values.collateral ?? "lovelace"),
         unit: int(values.unit ?? "2000000", "--unit"),
         closeTime,
         resolveDeadline,
         claimDeadline,
         resolver,
-      });
+        },
+        { document },
+      );
       console.log(`Market ${marketId} created: ${await submit(provider, wallet, built)}`);
-      console.log(`  question hash ${questionHash(values.question)} ("${values.question}")`);
+      const shown = document ? (JSON.parse(document) as { question?: string }).question : values.question;
+      console.log(`  question hash ${questionHash(questionText)} ("${shown}")${document ? ", document published (label 674)" : ""}`);
       console.log(`  closes ${when(closeTime)}, resolve by ${when(resolveDeadline)}, claim by ${when(claimDeadline)}`);
       return;
     }

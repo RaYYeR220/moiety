@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "question": "Will more DRep stake vote yes than no on the 2027 Net Change Limit info action before its voting ends?",
+  "rules": "Info actions are never ratified. YES if the last Koios proposal_voting_summary for gov_action1udcsf62atz6elc3fl0a3gvtdzh62z7ztfkt0387aawg3lq02kyvsq694cc5 before the action expires reports drep_yes_pct above 50. NO otherwise. Invalid if the action is withdrawn or the summary cannot be read by the resolve deadline.",
+  "source": {
+    "kind": "cardano-governance-action",
+    "network": "mainnet",
+    "id": "gov_action1udcsf62atz6elc3fl0a3gvtdzh62z7ztfkt0387aawg3lq02kyvsq694cc5",
+    "tx": "e37104e95d58b59fe229fbfb14316d15f4a1784b4d96f89fddeb911f81eab119",
+    "index": 0,
+    "type": "InfoAction",
+    "expiresEpoch": 679
+  }
+}

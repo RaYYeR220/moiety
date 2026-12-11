@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "question": "Will Koios report DRep support of at least 67% for Mesh SDK Maintenance 2026 at 12:00 UTC on 11 December 2026?",
+  "rules": "Read Koios proposal_voting_summary for gov_action1ddqf0puqav2lg3uxx2dnnj287hlnw93yvnkyj37ul764myfe4hrsq7exfux on Cardano mainnet at 2026-12-11T12:00:00Z or as soon after as it answers. YES if drep_yes_pct is 67 or more, NO if it is below 67. Invalid if the summary cannot be read by the resolve deadline.",
+  "source": {
+    "kind": "cardano-governance-action",
+    "network": "mainnet",
+    "id": "gov_action1ddqf0puqav2lg3uxx2dnnj287hlnw93yvnkyj37ul764myfe4hrsq7exfux",
+    "tx": "6b40978780eb15f44786329b39c947f5ff37162464ec4947dcffb55d9139adc7",
+    "index": 0,
+    "type": "TreasuryWithdrawals",
+    "expiresEpoch": 675
+  }
+}
