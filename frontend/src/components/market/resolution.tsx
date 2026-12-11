@@ -322,7 +322,11 @@ function OptimisticTimeline({ market, now, createdTx, refreshKey }: { market: Ma
             <b className="num">{ada(primary.datum.bond)} ₳</b>.
           </p>
         ) : resolved ? (
-          <p className="muted small">A bonded claim settled this market.</p>
+          <p className="muted small">
+            {disputed
+              ? "A bonded claim was challenged before its liveness ended, so the court decided the outcome."
+              : "A bonded claim stood through its liveness and settled this market."}
+          </p>
         ) : closed && market.phase !== "expired" ? (
           <AssertForm market={market} now={now} />
         ) : market.phase === "expired" ? (
@@ -340,7 +344,9 @@ function OptimisticTimeline({ market, now, createdTx, refreshKey }: { market: Ma
               : now < primary.datum.livenessEnd
                 ? <>ends in <Countdown to={primary.datum.livenessEnd} /></>
                 : `ended ${utc(primary.datum.livenessEnd)}`
-            : undefined
+            : resolved && disputed
+              ? "challenged"
+              : undefined
         }
         tx={disputed ? (primary ? primary.ref.txHash : trail?.disputeTx) : undefined}
       >
@@ -369,6 +375,9 @@ function OptimisticTimeline({ market, now, createdTx, refreshKey }: { market: Ma
           </p>
         )}
         {!primary && !resolved && <p className="muted small">An undisputed claim stands after {duration(d.liveness)}.</p>}
+        {!primary && resolved && disputed && (
+          <p className="muted small">The disputer matched the bond, and the same transaction opened the court.</p>
+        )}
       </Step>
 
       {disputed && primary ? (
