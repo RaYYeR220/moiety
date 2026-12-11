@@ -1,0 +1,175 @@
+{
+  "version": 1,
+  "network": "preprod",
+  "networkId": 0,
+  "settings": {
+    "seedUtxo": {
+      "txHash": "b7eb625a0612edbac3525453f1dccfb5e5439c5961267f8a34eddf0dde029b46",
+      "outputIndex": 0
+    },
+    "authKeyHash": "a9f4d8b21238395f1f5b8e30e138421a63c0d7329be13d3851139484",
+    "applyDelay": 600000,
+    "policyId": "3da11ae239b552f2e3671ecbc3eb29663b3954ce19d9edacb9322ece",
+    "tokenName": "73657474696e6773",
+    "address": "addr_test1wq76zxhz8x649uhrvu0vhslt99nrkw25ecvanmdvhyezanscas66y"
+  },
+  "scripts": {
+    "market": {
+      "hash": "2f30a5f43188c6e1bce13f8493317b3ebbd12c5234510b8d0d7fbe8f",
+      "address": "addr_test1wqhnpf05xxyvdcduuylcfye30vlth5fv2g69zzudp4lmarclwhhk9",
+      "reference": {
+        "txHash": "b2a9ab20b4a0d95c59ad08cbc3e279762c45ee17f596c96f2f0a45ae19e60415",
+        "outputIndex": 0
+      }
+    },
+    "shares": {
+      "hash": "d558d92d53eff1938df66628e82d377d866c70b8b4e32bbe4bdc821e",
+      "address": "addr_test1wr243kfd20hlryud7enz36pdxa7cvmrshz6wx2a7f0wgy8s6as4pa",
+      "reference": {
+        "txHash": "b2a9ab20b4a0d95c59ad08cbc3e279762c45ee17f596c96f2f0a45ae19e60415",
+        "outputIndex": 1
+      }
+    },
+    "book": {
+      "hash": "bbc66f65b485e3634ec6cabbc6a786b95777d51fe1c7e006c6d7c926",
+      "address": "addr_test1wzauvmm9kjz7xc6wcm9th348s6u4wa74rlsu0cqxcmtujfsjs5rss",
+      "reference": {
+        "txHash": "b2a9ab20b4a0d95c59ad08cbc3e279762c45ee17f596c96f2f0a45ae19e60415",
+        "outputIndex": 2
+      }
+    }
+  },
+  "referenceHolder": {
+    "address": "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d",
+    "script": {
+      "type": "any",
+      "scripts": []
+    }
+  },
+  "blueprint": {
+    "compiler": "v1.1.24+bacbeb3",
+    "plutusVersion": "v3"
+  },
+  "transactions": {
+    "settings": "812f7385cc6f232534524c439c287834ccdea2e8f501b8ce35825626065fa3aa",
+    "referenceScripts": "b2a9ab20b4a0d95c59ad08cbc3e279762c45ee17f596c96f2f0a45ae19e60415",
+    "court": [
+      "e830ec22ba2864011b76c7946e827fbbd37196450fed13304cef4d2e025d6894",
+      "414799b082f5b9168e4f9c4fd6572c44ee672c2c3482b9ab566f75ea17d5e0d8",
+      "7db6990ce07c8784714d5e1c38da47d2d3a6755faf7e311b1a9151fd58fccc6a",
+      "842abb92e0e250a2d323cf902e3f618b7a3c1e59b1192aa2cf578f218b468cfd",
+      "79ad4f08b7f8555d17d2ea8e676ea33fbb6a8da47cd9a2ecd16a35845a2f6d20",
+      "9cd8f6517ae1ddf838b465f784ac1096e02583793989038a00b6328156317464"
+    ]
+  },
+  "deployedAt": "2026-12-11T11:14:23.547Z",
+  "dao": {
+    "settings": {
+      "seedUtxo": {
+        "txHash": "a2be68516e4d1e8bb49b32c4465825fb5fc35cd9af7ddeb7b207839b0478f744",
+        "outputIndex": 1
+      },
+      "authKeyHash": "a9f4d8b21238395f1f5b8e30e138421a63c0d7329be13d3851139484",
+      "applyDelay": 600000,
+      "policyId": "2644d7578da4392f3e44e98ebb1ac7dcbac9cb934a5efa2ead250ab5",
+      "tokenName": "73657474696e6773",
+      "address": "addr_test1wqnyf46h3kjrjte7gn5cawc6clwt4jwtjd99a73w45js4dgvglnj6"
+    },
+    "token": {
+      "policy": "9caad7d5d64621269e071d92d2a2cc4803cceac3fd6dd80c62571920",
+      "name": "4d6f69657479436f757274",
+      "script": {
+        "type": "all",
+        "scripts": [
+          {
+            "type": "sig",
+            "keyHash": "a9f4d8b21238395f1f5b8e30e138421a63c0d7329be13d3851139484"
+          },
+          {
+            "type": "before",
+            "slot": "141563351"
+          }
+        ]
+      },
+      "mintableUntil": 1797246551000,
+      "label": "Demo court token for test networks: minted only by the deployer's key, only before mintableUntil. Not a real governance token."
+    },
+    "thresholds": {
+      "create": "1000",
+      "cosign": "1",
+      "accept": "1000",
+      "vote": "1",
+      "execute": "1000"
+    },
+    "timings": {
+      "draftLength": 600000,
+      "votingLength": 1800000,
+      "tallyLength": 600000
+    },
+    "stake": {
+      "hash": "5fca582d75f34246484b6e86a3beaffc7648b02c2e581e8967743f95",
+      "address": "addr_test1wp0u5kpdwhe5y3jgfdhgdga74l78vj9s9sh9s85fva6rl9gay3z7t",
+      "reference": {
+        "txHash": "7db6990ce07c8784714d5e1c38da47d2d3a6755faf7e311b1a9151fd58fccc6a",
+        "outputIndex": 1
+      }
+    },
+    "proposal": {
+      "hash": "3283397c7aea7202d56d8a37c7964c33b9048e10772c3b691435cd8e",
+      "address": "addr_test1wqegxwtu0t48yqk4dk9r03ukfsemjpywzpmjcwmfzs6umrsdq8xl0",
+      "reference": {
+        "txHash": "842abb92e0e250a2d323cf902e3f618b7a3c1e59b1192aa2cf578f218b468cfd",
+        "outputIndex": 0
+      }
+    },
+    "vote": {
+      "hash": "3e2569bb4c1998708966b9c735361c9f381a851457c5c732d2ad2c15",
+      "address": "addr_test1wqlz26dmfsvesuyfv6uuwdfkrj0nsx59z3tut3ej62kjc9gq470tz",
+      "reference": {
+        "txHash": "842abb92e0e250a2d323cf902e3f618b7a3c1e59b1192aa2cf578f218b468cfd",
+        "outputIndex": 1
+      }
+    },
+    "seat": {
+      "name": "512d8edfbff6fd8c19a1ae9f1d01e6d0e7f84493baa8d8e4f3dc2d6ee5cebdf4",
+      "createdAt": {
+        "txHash": "9cd8f6517ae1ddf838b465f784ac1096e02583793989038a00b6328156317464",
+        "outputIndex": 0
+      }
+    }
+  },
+  "court": {
+    "yesWins": {
+      "hash": "bfbc75f93d4ff48bbe2ddec58131e518b67875ba6d3aaabedc6ad9b5",
+      "address": "addr_test1wzlmca0e848lfza79h0vtqf3u5vtv7r4hfkn4247m34dndggm0av3",
+      "reference": {
+        "txHash": "414799b082f5b9168e4f9c4fd6572c44ee672c2c3482b9ab566f75ea17d5e0d8",
+        "outputIndex": 1
+      }
+    },
+    "noWins": {
+      "hash": "3f64ada67f004994d2f48a60ab93e7854dbdce0e2ed8abf37be6d851",
+      "address": "addr_test1wqlkftdx0uqyn9xj7j9xp2unu7z5m0wwpchd32ln00nds5glmax45",
+      "reference": {
+        "txHash": "414799b082f5b9168e4f9c4fd6572c44ee672c2c3482b9ab566f75ea17d5e0d8",
+        "outputIndex": 2
+      }
+    },
+    "invalid": {
+      "hash": "6da4d1c4ced04235b17424288ebc3fa6da1b0be910b8d818c94f94b7",
+      "address": "addr_test1wpk6f5wyemgyydd3wsjz3r4u87nd5xctaygt3kqce98efdcz9y2cs",
+      "reference": {
+        "txHash": "7db6990ce07c8784714d5e1c38da47d2d3a6755faf7e311b1a9151fd58fccc6a",
+        "outputIndex": 0
+      }
+    }
+  },
+  "resolver": {
+    "hash": "340cdf709eaee6543c012297384b791faaf8143e2a38ab3bfe4dc3b5",
+    "address": "addr_test1wq6qehmsn6hwv4puqy3fwwzt0y0647q58c4r32emlexu8dgdnqv72",
+    "reference": {
+      "txHash": "414799b082f5b9168e4f9c4fd6572c44ee672c2c3482b9ab566f75ea17d5e0d8",
+      "outputIndex": 0
+    }
+  }
+}
