@@ -35,6 +35,7 @@ export type GovAction = {
   type: string;
   title: string | null;
   proposedEpoch: number;
+  /** Koios `expiration`: the action is ratified as this epoch starts at the latest, or expires then. */
   expiresEpoch: number;
   /** Treasury withdrawal amount in lovelace (decimal string), if any. */
   withdrawal: string | null;

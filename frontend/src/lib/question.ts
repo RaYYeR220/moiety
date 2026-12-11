@@ -21,7 +21,10 @@ export type QuestionSource =
       tx: string;
       index: number;
       type: string;
-      /** The last epoch the action can be ratified in. */
+      /**
+       * Koios `expiration`: the action is ratified as this epoch starts at the
+       * latest, or expires then.
+       */
       expiresEpoch: number;
     }
   | { kind: "url"; url: string };
@@ -152,8 +155,8 @@ export function governanceDoc(p: {
       ? `Will DReps holding more yes than no stake back "${p.title}" when its voting ends?`
       : `Will "${p.title}" be ratified by epoch ${p.expiresEpoch}?`);
   const rules = info
-    ? `Info actions are never ratified. YES if, at the end of epoch ${p.expiresEpoch} (the action's last epoch), ` +
-      `Koios proposal_voting_summary for ${p.id} reports drep_yes_pct above 50. NO otherwise. ` +
+    ? `Info actions are never ratified. YES if the last Koios proposal_voting_summary for ${p.id} before epoch ` +
+      `${p.expiresEpoch} starts (when the action expires) reports drep_yes_pct above 50. NO otherwise. ` +
       `Invalid if the action is withdrawn or the vote summary cannot be read.`
     : `YES if governance action ${p.id} (tx ${p.tx}#${p.index}) has a ratified epoch at or before epoch ${p.expiresEpoch} ` +
       `in the Cardano mainnet ledger, as Koios proposal_list reports it. NO if it expires or is dropped unratified. ` +

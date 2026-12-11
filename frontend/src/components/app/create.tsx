@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 
-import { epochEnd } from "@/lib/epochs";
+import { epochStart } from "@/lib/epochs";
 import { ada, bps, duration, parseAda, pct, short, utc } from "@/lib/format";
 import { chunkUtf8, commit, governanceDoc, type QuestionDoc } from "@/lib/question";
 import type { GovAction, Governance } from "@/lib/types";
@@ -72,12 +72,14 @@ export function CreateMarket({ governance, preselect }: { governance: Governance
   const [resolveBy, setResolveBy] = useState("");
   const [claimBy, setClaimBy] = useState("");
 
-  // Defaults: a governance market closes when the action's last epoch ends;
-  // the deadlines leave the shortest windows Settings allows, plus an hour.
+  // Defaults: a governance market closes an hour before the epoch boundary
+  // that decides the action (ratified or expired as epoch `expiresEpoch`
+  // starts), so nobody trades on a known outcome; the deadlines leave the
+  // shortest windows Settings allows, plus an hour.
   useEffect(() => {
     if (!params) return;
     const now = Date.now();
-    const c = source === "gov" && action ? Math.max(epochEnd(action.expiresEpoch), now + HOUR) : now + 3 * 24 * HOUR;
+    const c = source === "gov" && action ? Math.max(epochStart(action.expiresEpoch) - HOUR, now + HOUR) : now + 3 * 24 * HOUR;
     const r = c + params.liveness + params.courtWindow + HOUR;
     const k = r + Math.max(params.minClaimWindow, HOUR) + HOUR;
     setClose(toInput(c));
@@ -193,7 +195,7 @@ export function CreateMarket({ governance, preselect }: { governance: Governance
                         <span className="row1">
                           <span className="tag">{TYPE_LABEL[a.type] ?? a.type}</span>
                           {a.withdrawal && <span className="num small">{ada(BigInt(a.withdrawal), 0)} ₳</span>}
-                          <span className="muted small">expires after epoch {a.expiresEpoch}</span>
+                          <span className="muted small">decided as epoch {a.expiresEpoch} starts</span>
                         </span>
                         <span className="gtitle">{a.title ?? short(a.id, 18, 8)}</span>
                         <Gauge action={a} />
