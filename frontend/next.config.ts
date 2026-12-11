@@ -20,6 +20,9 @@ const config: NextConfig = {
   // The deployment records (../deployments) and the SDK (../off-chain) live
   // beside the app, at the project root.
   outputFileTracingRoot: projectRoot,
+  // The server reads the deployment record at run time; ship it with every
+  // server route when the app is deployed on its own.
+  outputFileTracingIncludes: { "/**": ["../deployments/*.json"] },
   turbopack: {
     root: projectRoot,
     resolveAlias: meshAlias,
