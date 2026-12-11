@@ -2,13 +2,15 @@
 
 **Prediction markets on Cardano governance, settled in the open.**
 
-The Mesh SDK maintenance request (600,000 ₳ from the Cardano treasury) has 50.05% of the DRep stake it needs to pass; it needs 67%, and it expires at the end of epoch 675. Today the only way to hold a view on that vote is to talk about it. Moiety lets anyone hold one: lock 1 ₳, receive one YES half and one NO half, keep the half you believe in and sell the other. When the vote settles, the half that was right redeems for 1 ₳.
+Live on preprod: **https://moiety-sigma.vercel.app** (no wallet or key needed). Reviewing? [JUDGES.md](JUDGES.md) is a ten-minute path through it.
+
+The Mesh SDK maintenance request (600,000 ₳ from the Cardano treasury) had 50.45% of the voting DRep stake at noon UTC on 11 December; it needs 67%, and the vote is decided when epoch 675 starts on 20 December. Today the only way to hold a view on that vote is to talk about it. Moiety lets anyone hold one: lock 1 ₳, receive one YES half and one NO half, keep the half you believe in and sell the other. When the vote settles, the half that was right redeems for 1 ₳.
 
 Moiety is the conditional-token prediction market the ContractsLibrary roadmap marks *Implement now* (candidate #7), built to the library's ready-to-audit bar and composed from its parts:
 
 - **Complete sets.** 1 unit of collateral mints 1 YES + 1 NO; a complete set always burns back for 1 unit before settlement. After settlement the winning half pays 1 unit less a 2% fee, the losing half pays nothing, and if a market ends Invalid every share pays exactly half a unit. Solvency holds by construction and is property-tested against the real minting policy.
 - **A book that needs no liquidity providers.** Orders are UTxOs anyone can fill, wholly or partly, at the maker's price or better. When a YES bid at 0.62 and a NO bid at 0.40 add up to more than 1 ₳, anyone can match them by minting a fresh pair and keep the 0.02 spread. The book and the shares policy never refer to each other: the match is two ordinary fills and a mint in one transaction.
-- **Resolution with a court.** Anyone asserts an outcome by locking the market's bond. If nobody disputes it within the liveness window it stands. A dispute matches the bond and opens a court in the same transaction: a poll of a ContractsLibrary DAO whose three options are three ruling scripts. The protocol holds its own court seat (a DAO stake position owned by the resolver script), so anyone can dispute without holding DAO stake. The winning ruling leaves a permanent on-chain receipt that anyone applies; the side it agrees with takes both bonds, and a wrong unchallenged claim forfeits its bond to the treasury.
+- **Resolution with a court.** Anyone asserts an outcome by locking the market's bond. If nobody disputes it within the liveness window it stands. A dispute matches the bond and opens a court in the same transaction: a poll of a ContractsLibrary DAO whose three options are three ruling scripts. The protocol holds its own court seat (a DAO stake position owned by the resolver script), so anyone can dispute without holding DAO stake. The winning ruling leaves a permanent on-chain receipt that anyone applies; the side it agrees with gets its bond back plus half of the other side's, the treasury the other half.
 
 ## How it uses cardano-init and ContractsLibrary
 
@@ -138,6 +140,16 @@ Each question document sits in its market's creation transaction (CIP-20 metadat
 | Disputed through the court seat: the court poll is opened in the same transaction | [8e79b26fad…](https://preprod.cardanoscan.io/transaction/8e79b26fad855dcb455f423301233d5539d35101e6ece1c64c0e3005a5cd8d2a) |
 | The poll accepted for voting | [85867c92eb…](https://preprod.cardanoscan.io/transaction/85867c92eb85c9581a17e827eea954785a4290c36e233123c0cd11c187d1e22d) |
 | Court tokens staked and a YES vote cast | [1f153b47f6…](https://preprod.cardanoscan.io/transaction/1f153b47f688384a0fd0e7050c8318f78bab488870980e0a256e0107622de82d) |
+| Voting ended | [df8f6b76ab…](https://preprod.cardanoscan.io/transaction/df8f6b76ab3763fb9faacaf43f26e62462478c6e224d67502caf6fe9139be977) |
+| Votes tallied | [23a9013192…](https://preprod.cardanoscan.io/transaction/23a9013192cca8a2a05f9ef14165310f6899d66b1d6ff79ab7e02475cbc67259) |
+| Poll closed: the winning court script mints its ruling receipt | [5cdbd4923d…](https://preprod.cardanoscan.io/transaction/5cdbd4923db0597fd31f39df3d106a4216a8047141390045da33eecf607f37c0) |
+| Ruling applied from the receipt: the 50% market resolves YES; the disputer gets its bond back plus half of the claimant's, the treasury the other half | [3b8223eb5c…](https://preprod.cardanoscan.io/transaction/3b8223eb5cadc72daa3d4e92640dce18943b36f986046b93b519d1f146d87f97) |
+| 10 winning YES redeemed for 19.6 ₳ (2 ₳ each, less the 2% fee) | [a2e92f3f2c…](https://preprod.cardanoscan.io/transaction/a2e92f3f2c7298330b415d5e273b5631049f836c98fe69f033e1a372d970da90) |
+| 67% market: nobody disputed, so the claim is finalized after its liveness | [8105436c72…](https://preprod.cardanoscan.io/transaction/8105436c723267a34f0b1aa111dd36fa9088066142e14f3ec21e2508ba4b5850) |
+| 10 winning NO redeemed for 19.6 ₳ | [2460aa3038…](https://preprod.cardanoscan.io/transaction/2460aa3038cd0fc776ac7c0f6d9bdaa5d5f0e9681042796ca38858c3c48e3da1) |
+| A maker takes back an order left on a settled market | [0011a77023…](https://preprod.cardanoscan.io/transaction/0011a770230f86efce17b7384d1e3e4d50cbe6366157cb4014d875efb619f3e5) |
+
+Three YES bids cross a resting NO bid on the Mesh SDK, Cardano Global Events and Mithril markets ([bcb31f5b74…](https://preprod.cardanoscan.io/transaction/bcb31f5b74b7afc7e7eca3d7f27abc3842808f8ebaa99dfbeca5528d509f7911), [4c2d0fd01f…](https://preprod.cardanoscan.io/transaction/4c2d0fd01fe4f60404da62d9d6ca99f8f2c0834ced1c5c7118f0625653c1e8eb), [a9599a478f…](https://preprod.cardanoscan.io/transaction/a9599a478f1b3fa4b8a62b854827cc4330ceb1a8b18ded0a55e6ebfdda8a351f)): anyone can press Match on those market pages, mint 3 pairs and keep the 0.06 ₳ spread.
 
 ## Repository
 
@@ -149,6 +161,10 @@ tx3/         Tx3 templates for every Moiety transaction
 frontend/    Next.js app
 spec/        protocol specification
 deployments/ deployment records
+pitch/       the business case (moiety-pitch.pdf)
+JUDGES.md    a ten-minute review path
+CLAIMS.md    every claim with its evidence, and what is not claimed
+SECURITY.md  review rounds and the test behind each finding
 FEEDBACK.md  developer experience notes
 ```
 
